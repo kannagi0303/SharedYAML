@@ -1,0 +1,18 @@
+[package]
+name = "shared-yaml"
+version = "0.1.0"
+edition = "2024"
+description = "Transactional YAML snapshots and cross-process change notifications on Windows"
+license = "MIT"
+readme = "README.md"
+publish = false
+
+[dependencies]
+getrandom = "0.4.3"
+serde = "1.0.229"
+sha2 = "0.10.9"
+yaml_serde = "0.10.7"
+
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
