@@ -1,16 +1,21 @@
 # SharedYAML
 
-SharedYAML stores readable YAML documents with serialized transactions and cross-process change notifications. The Rust crate currently targets the local NTFS filesystems on Windows. Writers and listeners should run with the same account in the same Windows logon session.
+SharedYAML stores standard UTF-8 YAML with serialized transactions and cross-process change notifications. The YAML file is the source of truth. A normal editor can save the document and subscribed applications refresh from the file. The Rust crate targets stable local NTFS directories on Windows.
 
 ## Quick start
 
 ```rust,no_run
-use shared_yaml::open;
+use shared_yaml::{Change, open};
 
 fn main() -> shared_yaml::Result<()> {
     let reader = open("settings.yaml")?;
     let _subscription = reader.watch(&["music", "volume"], |change| {
-        println!("{change:?}");
+        match change {
+            Change::Snapshot(value) => println!("Current value: {value:?}"),
+            Change::Changed { current, .. } => println!("Updated value: {current:?}"),
+            Change::Invalidated(error) => eprintln!("Settings need attention: {error}"),
+            Change::Stopped(error) => eprintln!("Subscription stopped: {error}"),
+        }
     })?;
 
     reader.set(&["music", "volume"], 80)?;
@@ -26,6 +31,8 @@ fn main() -> shared_yaml::Result<()> {
 }
 ```
 
-Use `shared-yaml = { path = "../SharedYAML" }` in another local Rust project. The crate uses a standard Cargo manifest. See [Rust storage contract](spec/storage.md) for supported paths, commit behavior and notification semantics and the upgrade boundary. The [Windows coordination protocol](spec/windows-protocol.md) defines the wire layout.
+Use `shared-yaml = { path = "../SharedYAML" }` in a local Rust project. An external editor can save a copy it loaded before another process committed. Use SharedYAML transactions when multiple processes need coordinated writes.
+
+See the [storage contract](spec/storage.md), [Windows coordination protocol](spec/windows-protocol.md), and [notification study](spec/windows-notification-study.md).
 
 The Windows coordination implementation draws on the MIT-licensed yt-dlp-gui-v2 project. The inherited copyright and license appear in [LICENSE.txt](LICENSE.txt).

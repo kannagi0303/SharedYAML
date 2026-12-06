@@ -1,7 +1,7 @@
 use std::{
     cell::Cell,
-    fs,
-    io::{self, ErrorKind, Write},
+    fs::{self, File},
+    io::{self, ErrorKind, Read, Write},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -9,14 +9,16 @@ use std::{
 use crate::{
     Error, Result, Transaction, Value,
     transaction::deserialize_at,
-    windows::{MutexGuard, create_stage, directory_key, replace_snapshot, signal_subscribers},
+    windows::{
+        MutexGuard, create_stage, directory_key, file_identity, open_snapshot, replace_snapshot,
+        stage_for_rename,
+    },
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-const REVISION_PREFIX: &str = "# shared-yaml-revision: ";
 const STAGE_PREFIX: &str = ".shared-yaml-";
 const STAGE_SUFFIX: &str = ".pending";
-const STAGE_NAME: &str = ".shared-yaml-v2.pending";
+const STAGE_NAME: &str = ".shared-yaml-v3.pending";
 const REPARSE_POINT: u32 = 0x400;
 
 thread_local! {
@@ -96,8 +98,8 @@ fn verify_document_name(name: &str) -> Result<()> {
 impl Reader {
     /// Read a committed value. An empty path selects the document root.
     pub fn get<T: DeserializeOwned>(&self, path: &[&str]) -> Result<Option<T>> {
-        let snapshot = read_snapshot(&self.path)?;
-        deserialize_at(snapshot.root.as_ref(), path)
+        let snapshot = parse_snapshot(read_bytes(&self.path)?.as_deref())?;
+        deserialize_at(snapshot.as_ref(), path)
     }
 
     /// Commit a single assignment.
@@ -144,10 +146,10 @@ impl Reader {
         let bytes = read_bytes(&self.path)?;
         let before = parse_snapshot(bytes.as_deref())?;
         let mut tx = Transaction {
-            root: before.root.clone(),
+            root: before.clone(),
         };
         let output = operation(&mut tx)?;
-        if let Some(root) = tx.root.filter(|root| before.root.as_ref() != Some(root)) {
+        if let Some(root) = tx.root.filter(|root| before.as_ref() != Some(root)) {
             self.commit(&stage, bytes.as_deref(), &root)?;
         }
         Ok(output)
@@ -155,28 +157,34 @@ impl Reader {
 
     fn commit(&self, stage: &Path, baseline: Option<&[u8]>, root: &Value) -> Result<()> {
         let yaml = yaml_serde::to_string(root)?;
-        let mut revision = [0u8; 16];
-        getrandom::fill(&mut revision).map_err(|error| io::Error::other(error.to_string()))?;
-        let payload = format!(
-            "{REVISION_PREFIX}{:032x}\n{yaml}",
-            u128::from_le_bytes(revision)
-        );
         let mut staged = create_stage(stage)?;
         let written = staged
-            .write_all(payload.as_bytes())
+            .write_all(yaml.as_bytes())
             .and_then(|()| staged.sync_all());
         let result = (|| -> Result<()> {
             written?;
-            if read_bytes(&self.path)?.as_deref() != baseline {
+            let staged_for_rename = stage_for_rename(stage)?;
+            drop(staged);
+            // Keep a read handle that denies in-place writes through the
+            // replace. Rename-based editors can still change the pathname.
+            let mut current = snapshot_handle(&self.path)?;
+            if read_handle(current.as_mut())?.as_deref() != baseline {
                 return Err(Error::Conflict);
             }
-            // Readers reacquire the mutex. Signalling here also covers an
-            // immediate process exit after a successful replacement.
-            signal_subscribers(&self.directory_key)?;
-            replace_snapshot(&staged, &self.path)?;
+            if let Some(current) = current.as_ref() {
+                let latest = snapshot_handle(&self.path)?.ok_or(Error::Conflict)?;
+                if file_identity(&latest)? != file_identity(current)? {
+                    return Err(Error::Conflict);
+                }
+            }
+            match replace_snapshot(&staged_for_rename, &self.path, current.is_some()) {
+                Err(error) if baseline.is_none() && error.kind() == ErrorKind::AlreadyExists => {
+                    return Err(Error::Conflict);
+                }
+                result => result?,
+            }
             Ok(())
         })();
-        drop(staged);
         if result.is_err() {
             let _ = remove_stage(stage);
         }
@@ -184,48 +192,41 @@ impl Reader {
     }
 }
 
-pub(crate) struct Snapshot {
-    pub(crate) root: Option<Value>,
-    pub(crate) revision: Option<String>,
-}
-
-pub(crate) fn read_snapshot(path: &Path) -> Result<Snapshot> {
-    parse_snapshot(read_bytes(path)?.as_deref())
-}
-
-fn parse_snapshot(bytes: Option<&[u8]>) -> Result<Snapshot> {
+pub(crate) fn parse_snapshot(bytes: Option<&[u8]>) -> Result<Option<Value>> {
     let Some(bytes) = bytes else {
-        return Ok(Snapshot {
-            root: None,
-            revision: None,
-        });
+        return Ok(None);
     };
     let text = std::str::from_utf8(bytes)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    let revision = text
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix(REVISION_PREFIX))
-        .filter(|id| {
-            id.len() == 32
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        })
-        .map(str::to_owned);
-    Ok(Snapshot {
-        root: Some(yaml_serde::from_str(text)?),
-        revision,
-    })
+    Ok(Some(yaml_serde::from_str(text)?))
 }
 
-fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    verify_plain_file(path)?;
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+pub(crate) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    read_handle(snapshot_handle(path)?.as_mut())
+}
+
+fn snapshot_handle(path: &Path) -> Result<Option<File>> {
+    let file = match open_snapshot(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+        return Err(Error::InvalidPath(
+            "Expected a regular file without a reparse point",
+        ));
     }
+    Ok(Some(file))
+}
+
+fn read_handle(file: Option<&mut File>) -> Result<Option<Vec<u8>>> {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 fn verify_plain_file(path: &Path) -> Result<()> {

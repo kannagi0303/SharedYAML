@@ -1,21 +1,31 @@
 use crate::{
     Error, Reader, Result, Value,
-    document::{Snapshot, read_snapshot},
+    document::{parse_snapshot, read_bytes},
     transaction::value_at,
-    windows::{Listener, MutexGuard, StopEvent},
+    windows_notify::{DirectoryChanges, StopEvent},
 };
-use std::{sync::Arc, thread};
-use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+use std::{io, sync::Arc, thread};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+};
 
-/// Observations of a committed document or one of its mapping entries.
+const SETTLE_MS: u32 = 40;
+const RETRY_MS: [u32; 4] = [80, 240, 800, 2_000];
+
+/// Observations of the current valid YAML or one of its mapping entries.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
+    /// The first valid value, or confirmation that a previously invalidated
+    /// value is readable again and has the same contents.
     Snapshot(Option<Value>),
     Changed {
         previous: Option<Value>,
         current: Option<Value>,
     },
+    /// A read or parse failure. The worker keeps observing the document.
     Invalidated(String),
+    /// Windows could not start or maintain the directory notification.
+    Stopped(String),
 }
 
 /// Drop requests shutdown. A callback may still be in flight.
@@ -30,8 +40,7 @@ impl Drop for Subscription {
 }
 
 impl Reader {
-    /// Subscribe asynchronously. Callbacks run on a dedicated thread outside
-    /// the mutex. The first callback reports the initial snapshot or its error.
+    /// Subscribe asynchronously. Callbacks run on a dedicated thread.
     pub fn watch(
         &self,
         path: &[&str],
@@ -45,9 +54,9 @@ impl Reader {
             .name("shared-yaml-watch".into())
             .spawn(move || {
                 if let Err(error) = observe(reader, &path, &worker_stop, &mut callback)
-                    && !worker_stop.is_stopped()
+                    && !worker_stop.wait_timeout(0).unwrap_or(false)
                 {
-                    callback(Change::Invalidated(error.to_string()));
+                    callback(Change::Stopped(error.to_string()));
                 }
             })?;
         Ok(Subscription { stop })
@@ -60,87 +69,85 @@ fn observe(
     stop: &StopEvent,
     callback: &mut impl FnMut(Change),
 ) -> Result<()> {
-    let Some(initial_guard) = MutexGuard::acquire_until_stop(&reader.directory_key, stop)? else {
-        return Ok(());
-    };
-    let listener = Listener::register(&reader.directory_key)?;
-    let initial = read_snapshot(&reader.path).map(Some);
-    drop(initial_guard);
-    let Some(initial) = read_with_retry(&reader, &listener, stop, initial)? else {
-        return Ok(());
-    };
-    let mut revision = initial.revision;
-    let mut previous = value_at(initial.root.as_ref(), path).cloned();
-    if stop.is_stopped() {
-        return Ok(());
-    }
-    callback(Change::Snapshot(previous.clone()));
+    // The filesystem starts recording changes before the first read.
+    let directory = reader.path.parent().expect("Reader has a canonical parent");
+    let changes = DirectoryChanges::open(directory)?;
+    let mut previous: Option<Option<Value>> = None;
+    let mut invalidated = false;
+    let mut consecutive_retries = 0;
 
-    while listener.wait(stop)? {
-        let snapshot = read_signalled_snapshot(&reader, &listener, stop);
-        let snapshot = read_with_retry(&reader, &listener, stop, snapshot);
-        if stop.is_stopped() {
-            break;
+    loop {
+        let snapshot = stable_snapshot(&reader, stop);
+        if stop.wait_timeout(0)? {
+            return Ok(());
         }
-        let snapshot = match snapshot {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => break,
+        let retry = match snapshot {
+            Ok(Some(snapshot)) => {
+                let current = value_at(snapshot.as_ref(), path).cloned();
+                match &previous {
+                    Some(old) if old != &current => callback(Change::Changed {
+                        previous: old.clone(),
+                        current: current.clone(),
+                    }),
+                    None => callback(Change::Snapshot(current.clone())),
+                    Some(_) if invalidated => callback(Change::Snapshot(current.clone())),
+                    Some(_) => {}
+                }
+                previous = Some(current);
+                invalidated = false;
+                consecutive_retries = 0;
+                None
+            }
+            Ok(None) => return Ok(()),
             Err(error) => {
-                callback(Change::Invalidated(error.to_string()));
-                continue;
+                let retry = if retryable(&error) {
+                    let delay = RETRY_MS[consecutive_retries];
+                    consecutive_retries = (consecutive_retries + 1).min(RETRY_MS.len() - 1);
+                    Some(delay)
+                } else {
+                    consecutive_retries = 0;
+                    None
+                };
+                let changing =
+                    matches!(&error, Error::Io(io) if io.kind() == io::ErrorKind::WouldBlock);
+                if !changing
+                    && !invalidated
+                    && (retry.is_none() || consecutive_retries == RETRY_MS.len() - 1)
+                {
+                    callback(Change::Invalidated(error.to_string()));
+                    invalidated = true;
+                }
+                retry
             }
         };
-        if snapshot.revision.is_none() || snapshot.revision == revision {
-            continue;
-        }
-        revision = snapshot.revision;
-        let current = value_at(snapshot.root.as_ref(), path).cloned();
-        if previous != current {
-            let old = std::mem::replace(&mut previous, current.clone());
-            callback(Change::Changed {
-                previous: old,
-                current,
-            });
+        if !changes.wait(stop, retry)? {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
-// Retry only short-lived Windows file sharing or byte-range lock errors.
-// Waiting is interruptible and runs without a writer mutex.
-fn read_with_retry(
-    reader: &Reader,
-    listener: &Listener,
-    stop: &StopEvent,
-    mut snapshot: Result<Option<Snapshot>>,
-) -> Result<Option<Snapshot>> {
-    for delay in [40, 120, 360, 1000] {
-        let retryable = matches!(
-            &snapshot,
-            Err(Error::Io(error)) if matches!(
+fn retryable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Io(error) if error.kind() == io::ErrorKind::WouldBlock
+            || matches!(
                 error.raw_os_error().map(|code| code as u32),
-                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                Some(ERROR_ACCESS_DENIED | ERROR_DELETE_PENDING | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
             )
-        );
-        if !retryable {
-            break;
-        }
-        if stop.wait_timeout(delay)? {
-            return Ok(None);
-        }
-        snapshot = read_signalled_snapshot(reader, listener, stop);
-    }
-    snapshot
+    )
 }
 
-fn read_signalled_snapshot(
-    reader: &Reader,
-    listener: &Listener,
-    stop: &StopEvent,
-) -> Result<Option<Snapshot>> {
-    let Some(_guard) = MutexGuard::acquire_until_stop(&reader.directory_key, stop)? else {
+fn stable_snapshot(reader: &Reader, stop: &StopEvent) -> Result<Option<Option<Value>>> {
+    if stop.wait_timeout(SETTLE_MS)? {
         return Ok(None);
-    };
-    listener.reset()?;
-    read_snapshot(&reader.path).map(Some)
+    }
+    let first = read_bytes(&reader.path)?;
+    if stop.wait_timeout(SETTLE_MS)? {
+        return Ok(None);
+    }
+    let second = read_bytes(&reader.path)?;
+    if first != second {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "YAML is still changing").into());
+    }
+    parse_snapshot(second.as_deref()).map(Some)
 }

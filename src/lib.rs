@@ -11,6 +11,8 @@ mod transaction;
 mod watch;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_notify;
 
 #[cfg(windows)]
 pub use document::{Reader, open};
