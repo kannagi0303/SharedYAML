@@ -1,6 +1,6 @@
 [package]
 name = "shared-yaml"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Transactional YAML snapshots and cross-process change notifications on Windows"
 license = "MIT"
@@ -10,7 +10,6 @@ publish = false
 [dependencies]
 getrandom = "0.4.3"
 serde = "1.0.229"
-sha2 = "0.10.9"
 yaml_serde = "0.10.7"
 
 

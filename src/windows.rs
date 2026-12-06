@@ -1,4 +1,4 @@
-//! Per-document writer mutex and in-memory broadcast registration.
+//! Per-directory writer mutex and in-memory broadcast registration.
 //! One private manual-reset event per subscription; no files or polling.
 //! The same writer mutex protects all mapping accesses and subscription admission.
 use std::{ffi::c_void, io, marker::PhantomData, ptr, rc::Rc};
@@ -10,7 +10,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Storage::FileSystem::{
-        DELETE, FILE_GENERIC_WRITE, FILE_RENAME_INFO, FileRenameInfoEx, SetFileInformationByHandle,
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_RENAME_INFO,
+        FileIdInfo, FileRenameInfoEx, GetFileInformationByHandleEx, SetFileInformationByHandle,
     },
     System::WindowsProgramming::{
         FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
@@ -57,12 +58,12 @@ fn wide(name: &str) -> Vec<u16> {
     name.encode_utf16().chain(Some(0)).collect()
 }
 fn object_name(key: &str, suffix: &str) -> Vec<u16> {
-    wide(&format!("Local\\shared-yaml.rust.v1.{key}.{suffix}"))
+    wide(&format!("Local\\shared-yaml.v2.{key}.{suffix}"))
 }
 // Writers must agree even in different Windows logon sessions. The event
 // registry is session-local: Global file mappings require extra privileges.
 fn writer_name(key: &str) -> Vec<u16> {
-    wide(&format!("Global\\shared-yaml.rust.v1.{key}.writer"))
+    wide(&format!("Global\\shared-yaml.v2.{key}.writer"))
 }
 fn last_error() -> io::Error {
     io::Error::last_os_error()
@@ -266,7 +267,7 @@ impl Listener {
             }
         }
         let i = available
-            .ok_or_else(|| io::Error::other("YAML subscriber limit reached (128 per document)"))?;
+            .ok_or_else(|| io::Error::other("YAML subscriber limit reached (128 per directory)"))?;
         let mut id = [0; SLOT_BYTES];
         getrandom::fill(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
         if id == [0; SLOT_BYTES] {
@@ -313,9 +314,47 @@ impl StopEvent {
             SetEvent(self.0.0);
         }
     }
+    pub(super) fn wait_timeout(&self, milliseconds: u32) -> io::Result<bool> {
+        match unsafe { WaitForSingleObject(self.0.0, milliseconds) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(last_error()),
+        }
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
         unsafe { WaitForSingleObject(self.0.0, 0) == WAIT_OBJECT_0 }
     }
+}
+
+/// A directory already exists when a Reader is opened. NTFS supplies its
+/// identity even when none of the target filenames exist yet.
+pub(super) fn directory_key(path: &Path) -> io::Result<String> {
+    use std::fmt::Write;
+
+    let directory = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut identity = FILE_ID_INFO::default();
+    // The handle refers to the directory, and identity is the buffer required
+    // by FileIdInfo.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw_handle(),
+            FileIdInfo,
+            ptr::from_mut(&mut identity).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error());
+    }
+    let mut key = format!("{:016x}", identity.VolumeSerialNumber);
+    for byte in identity.FileId.Identifier {
+        write!(key, "{byte:02x}").expect("formatting into a String is infallible");
+    }
+    Ok(key)
 }
 
 pub(super) fn create_stage(path: &Path) -> io::Result<File> {

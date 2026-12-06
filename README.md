@@ -1,6 +1,6 @@
 # SharedYAML
 
-SharedYAML stores readable YAML documents with serialized transactions and cross-process change notifications. The Rust crate currently targets the Windows local filesystem. Writers and listeners should run with the same account in the same Windows logon session.
+SharedYAML stores readable YAML documents with serialized transactions and cross-process change notifications. The Rust crate currently targets the local NTFS filesystems on Windows. Writers and listeners should run with the same account in the same Windows logon session.
 
 ## Quick start
 
@@ -26,6 +26,6 @@ fn main() -> shared_yaml::Result<()> {
 }
 ```
 
-Use `shared-yaml = { path = "../SharedYAML" }` in another local Rust project. The crate uses a standard Cargo manifest. See [Rust storage contract](spec/storage.md) for supported paths, commit behavior and notification semantics.
+Use `shared-yaml = { path = "../SharedYAML" }` in another local Rust project. The crate uses a standard Cargo manifest. See [Rust storage contract](spec/storage.md) for supported paths, commit behavior and notification semantics and the upgrade boundary. The [Windows coordination protocol](spec/windows-protocol.md) defines the wire layout.
 
 The Windows coordination implementation draws on the MIT-licensed yt-dlp-gui-v2 project. The inherited copyright and license appear in [LICENSE.txt](LICENSE.txt).

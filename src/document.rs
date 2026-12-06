@@ -9,14 +9,14 @@ use std::{
 use crate::{
     Error, Result, Transaction, Value,
     transaction::deserialize_at,
-    windows::{MutexGuard, create_stage, replace_snapshot, signal_subscribers},
+    windows::{MutexGuard, create_stage, directory_key, replace_snapshot, signal_subscribers},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 
 const REVISION_PREFIX: &str = "# shared-yaml-revision: ";
 const STAGE_PREFIX: &str = ".shared-yaml-";
 const STAGE_SUFFIX: &str = ".pending";
+const STAGE_NAME: &str = ".shared-yaml-v2.pending";
 const REPARSE_POINT: u32 = 0x400;
 
 thread_local! {
@@ -44,7 +44,7 @@ impl Drop for TransactionScope {
 #[derive(Clone, Debug)]
 pub struct Reader {
     pub(crate) path: PathBuf,
-    pub(crate) key: String,
+    pub(crate) directory_key: String,
 }
 
 /// Open a document in an existing directory. A missing file is created
@@ -60,7 +60,9 @@ pub fn open(path: impl AsRef<Path>) -> Result<Reader> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let target = parent.canonicalize()?.join(name);
+    let parent = parent.canonicalize()?;
+    let directory_key = directory_key(&parent)?;
+    let target = parent.join(name);
     verify_plain_file(&target)?;
     let path = match target.canonicalize() {
         Ok(path) => path,
@@ -74,11 +76,10 @@ pub fn open(path: impl AsRef<Path>) -> Result<Reader> {
     if resolved_name != name {
         verify_document_name(resolved_name)?;
     }
-    let identity = path
-        .to_str()
-        .ok_or(Error::InvalidPath("Expected a Unicode Windows path"))?;
-    let key = format!("{:x}", Sha256::digest(identity.to_lowercase().as_bytes()));
-    Ok(Reader { path, key })
+    Ok(Reader {
+        path,
+        directory_key,
+    })
 }
 
 fn verify_document_name(name: &str) -> Result<()> {
@@ -116,18 +117,18 @@ impl Reader {
         operation: impl FnOnce(&mut Transaction) -> Result<T>,
     ) -> Result<T> {
         let _scope = TransactionScope::enter()?;
-        let guard = MutexGuard::acquire(&self.key, false)?
-            .ok_or_else(|| io::Error::other("Document mutex unavailable"))?;
+        let guard = MutexGuard::acquire(&self.directory_key, false)?
+            .ok_or_else(|| io::Error::other("Directory writer mutex unavailable"))?;
         self.run_transaction(guard, operation)
     }
 
-    /// Like `transaction`, returning `Ok(None)` if another writer is active.
+    /// Like `transaction`, returning `Ok(None)` if a writer in this directory is active.
     pub fn try_transaction<T>(
         &self,
         operation: impl FnOnce(&mut Transaction) -> Result<T>,
     ) -> Result<Option<T>> {
         let _scope = TransactionScope::enter()?;
-        let Some(guard) = MutexGuard::acquire(&self.key, true)? else {
+        let Some(guard) = MutexGuard::acquire(&self.directory_key, true)? else {
             return Ok(None);
         };
         self.run_transaction(guard, operation).map(Some)
@@ -138,9 +139,7 @@ impl Reader {
         _guard: MutexGuard,
         operation: impl FnOnce(&mut Transaction) -> Result<T>,
     ) -> Result<T> {
-        let stage = self
-            .path
-            .with_file_name(format!("{STAGE_PREFIX}{}{STAGE_SUFFIX}", self.key));
+        let stage = self.path.with_file_name(STAGE_NAME);
         remove_stage(&stage)?;
         let bytes = read_bytes(&self.path)?;
         let before = parse_snapshot(bytes.as_deref())?;
@@ -173,7 +172,7 @@ impl Reader {
             }
             // Readers reacquire the mutex. Signalling here also covers an
             // immediate process exit after a successful replacement.
-            signal_subscribers(&self.key)?;
+            signal_subscribers(&self.directory_key)?;
             replace_snapshot(&staged, &self.path)?;
             Ok(())
         })();
