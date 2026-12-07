@@ -1,6 +1,6 @@
 # Windows coordination protocol v3
 
-This describes writer coordination for Rust and the C# preview. The C# preview uses the same mutex, file identity, stage name, and replacement rules.
+Rust and C# use the same writer mutex, file identity, stage name, and replacement rules.
 
 - Open the resolved parent directory and read `FILE_ID_INFO` via `GetFileInformationByHandleEx`. The coordination key is the volume serial as 16 lowercase hexadecimal digits followed by the 16 file identifier bytes in returned order, each formatted as two lowercase hexadecimal digits.
 - The writer mutex is `Global\shared-yaml.v3.{key}.writer` and uses the default Windows security descriptor. A successful or abandoned mutex wait grants admission, with the calling thread releasing the mutex. The supported deployment is one user and logon session.

@@ -36,15 +36,15 @@ fn main() -> shared_yaml::Result<()> {
 }
 ```
 
-### C# preview
+### C#
 
-Target .NET 8 or later on Windows. Build the package from this repository.
+In a Windows project targeting .NET 8 or later, add the package.
 
 ```sh
-dotnet pack dotnet/SharedYAML.csproj -c Release
+dotnet add package SharedYAML
 ```
 
-Add `SharedYAML` from the local package in `dotnet/bin/Release`, then use it in a Windows project.
+To build a local package from this repository, run `dotnet pack dotnet/SharedYAML.csproj -c Release`. The package is in `dotnet/bin/Release`.
 
 ```csharp
 using SharedYaml;
@@ -84,7 +84,7 @@ Use [`reader.read_text()`](https://docs.rs/shared-yaml/latest/shared_yaml/struct
 | `Invalidated` | The file could not be read or parsed. The watcher keeps running. |
 | `Stopped` | The watcher could not start or continue. |
 
-### C# preview API
+### C# API
 
 | Call | What it does |
 | --- | --- |
