@@ -36,6 +36,25 @@ fn main() -> shared_yaml::Result<()> {
 }
 ```
 
+### C# preview
+
+Target .NET 8 or later on Windows. Build the package from this repository.
+
+```sh
+dotnet pack dotnet/SharedYAML.csproj -c Release
+```
+
+Add `SharedYAML` from the local package in `dotnet/bin/Release`, then use it in a Windows project.
+
+```csharp
+using SharedYaml;
+
+var file = YamlFile.Open("settings.yaml");
+file.Set(["music", "volume"], 80);
+var volume = file.Get<int>(["music", "volume"]);
+Console.WriteLine(volume.Value);
+```
+
 ## API
 
 ### Rust API
@@ -64,6 +83,21 @@ Use [`reader.read_text()`](https://docs.rs/shared-yaml/latest/shared_yaml/struct
 | `Changed` | The selected value changed. Includes the old and new values. |
 | `Invalidated` | The file could not be read or parsed. The watcher keeps running. |
 | `Stopped` | The watcher could not start or continue. |
+
+### C# preview API
+
+| Call | What it does |
+| --- | --- |
+| `YamlFile.Open(path)` | Open a file in an existing directory. |
+| `Get<T>(path)` | Read a typed value. `Found` tells a missing value from YAML null. |
+| `Set(path, value)` / `Remove(path)` | Set or remove a value at a literal mapping path. |
+| `Transaction(update)` / `TryTransaction(update, out result)` | Make several changes together. |
+| `Watch(path, callback)` | Watch a value, including editor saves. Use an empty path for the whole document. |
+| `ReadText()` / `ReadDocument()` | Read the original text or parse it as a YAML document. |
+| `LockText()` / `WriteText(yaml)` | Use a custom YAML codec and preserve the exact text. |
+| `WatchText(callback)` | Watch exact text, including comments and formatting. |
+
+Dispose subscriptions and text writers when finished.
 
 ## Windows support
 

@@ -1,0 +1,105 @@
+name: C# NuGet package
+
+on:
+  push:
+    branches: [main, "release/dotnet-*"]
+    paths: ["dotnet/**", ".github/check-dotnet-package.ps1", ".github/workflows/dotnet-release.yml", "README.md", "LICENSE"]
+  pull_request:
+    branches: [main]
+    paths: ["dotnet/**", ".github/check-dotnet-package.ps1", ".github/workflows/dotnet-release.yml", "README.md", "LICENSE"]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Validate, check NuGet Trusted Publishing, or publish from main
+        type: choice
+        options: [validate, oidc-check, publish]
+        default: validate
+      version:
+        description: Expected NuGet version (optional). Leave blank to use the verified package.
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+
+jobs:
+  validate:
+    name: Test and pack for Windows
+    runs-on: windows-2025
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      filename: ${{ steps.package.outputs.filename }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Install Rust for the interoperability test
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Verify the NuGet archive and external consumers
+        id: package
+        run: ./.github/check-dotnet-package.ps1 -OutputDirectory (Join-Path $env:RUNNER_TEMP 'nuget-package')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: SharedYAML-NuGet
+          path: ${{ runner.temp }}/nuget-package/${{ steps.package.outputs.filename }}
+          if-no-files-found: error
+
+  nuget:
+    name: NuGet.org Trusted Publishing
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.mode == 'oidc-check' || inputs.mode == 'publish')
+    needs: validate
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: shared-yaml-nuget
+      cancel-in-progress: false
+    steps:
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        if: inputs.mode == 'publish'
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode == 'publish'
+        with:
+          name: SharedYAML-NuGet
+          path: ${{ runner.temp }}/verified-nuget
+      - name: Check the release version and archive
+        if: inputs.mode == 'publish'
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+          VERIFIED_VERSION: ${{ needs.validate.outputs.version }}
+          PACKAGE_FILE: ${{ needs.validate.outputs.filename }}
+          PACKAGE_SHA256: ${{ needs.validate.outputs.sha256 }}
+        run: |
+          $expected = ([string] $env:EXPECTED_VERSION).Trim()
+          if ($expected -and $expected -cne $env:VERIFIED_VERSION) {
+            throw "Requested NuGet version $expected does not match $env:VERIFIED_VERSION."
+          }
+          $package = Join-Path (Join-Path $env:RUNNER_TEMP 'verified-nuget') $env:PACKAGE_FILE
+          if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -cne $env:PACKAGE_SHA256) {
+            throw 'The archive does not match the package tested by the validation job.'
+          }
+          "NUGET_PACKAGE=$package" >> $env:GITHUB_ENV
+      - name: Get a short-lived NuGet.org key
+        id: auth
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        with:
+          user: kannagi0303
+      - name: Publish the verified package
+        if: inputs.mode == 'publish'
+        env:
+          NUGET_API_KEY: ${{ steps.auth.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push $env:NUGET_PACKAGE --source 'https://api.nuget.org/v3/index.json' --api-key $env:NUGET_API_KEY
