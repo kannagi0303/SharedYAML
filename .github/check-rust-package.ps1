@@ -4,7 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Push-Location (Join-Path $PSScriptRoot '..')
+Push-Location (Join-Path $PSScriptRoot '../rust')
 try {
     $cargoNetwork = @()
     if ($Offline) { $cargoNetwork += '--offline' }
@@ -29,11 +29,15 @@ try {
             throw "Unexpected package root: $entry"
         }
         $relative = $entry.Substring($prefix.Length)
-        if ($relative -cnotmatch '^(\.cargo_vcs_info\.json|Cargo\.toml(\.orig)?|Cargo\.lock|LICENSE\.txt|README\.md|(src|spec)/[^/]+)$') {
+        if ($relative -cnotmatch '^(\.cargo_vcs_info\.json|Cargo\.toml(\.orig)?|Cargo\.lock|LICENSE|README\.md|src/[^/]+)$') {
             throw "Unexpected path in the public package: $relative"
         }
     }
-    if ($entries.Count -eq 0) { throw 'The package archive is empty.' }
+    foreach ($required in @('README.md', 'LICENSE')) {
+        if ($entries -cnotcontains "$prefix$required") {
+            throw "Missing from the public package: $required"
+        }
+    }
     Get-FileHash -LiteralPath $archive -Algorithm SHA256 | Format-List Algorithm, Hash
 
     $consumer = Join-Path ([IO.Path]::GetTempPath()) ("shared-yaml-consumer-" + [guid]::NewGuid().ToString('n'))
