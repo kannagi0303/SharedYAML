@@ -54,6 +54,8 @@ A path like `&["music", "volume"]` selects a nested key. Use `&[]` for the whole
 
 In a transaction, use `tx.get`, `tx.set`, and `tx.remove`. If the callback returns an error, the changes are discarded.
 
+Use [`reader.read_text()`](https://docs.rs/shared-yaml/latest/shared_yaml/struct.Reader.html#method.read_text) to read the original YAML text. Use [`reader.lock_text()`](https://docs.rs/shared-yaml/latest/shared_yaml/struct.Reader.html#method.lock_text) when your app writes its own YAML comments or formatting. [`TextTransaction::replace`](https://docs.rs/shared-yaml/latest/shared_yaml/struct.TextTransaction.html#method.replace) checks the new YAML and saves the exact text.
+
 ### Watch events
 
 | Event | Meaning |

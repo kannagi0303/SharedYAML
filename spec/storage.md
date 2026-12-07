@@ -16,6 +16,12 @@
 - Rename-based editors can still replace a pathname between the last check and the library's rename. An editor can also save previously loaded text after a SharedYAML transaction. Cross-process transaction isolation applies to participating writers. External operations converge to the latest readable YAML and may overwrite another writer's changes.
 - A failed replacement preserves the prior snapshot. The next transaction in the directory reclaims an abandoned regular stage under the writer mutex. Names beginning with `.shared-yaml-` and ending in `.pending` are reserved. Replacement visibility was checked on Windows x64 build 26200 and local NTFS. Power-loss durability, the minimum supported Windows release, and termination inside the OS rename call were not verified.
 
+## Text transactions
+
+- `read_text` reads the current UTF-8 snapshot without parsing it. `lock_text`, `try_lock_text`, and `lock_text_until` use the same directory writer mutex as Value transactions. The deadline and cancellation event bound mutex admission. Snapshot I/O follows successful admission.
+- `TextTransaction::bytes` can inspect an invalid UTF-8 or YAML snapshot. `text` requires UTF-8. `replace` validates new YAML and commits its exact text, including comments and line endings. Only an explicit replacement can replace an invalid snapshot. Snapshot I/O errors prevent admission and are never treated as corrupt content.
+- A byte-identical replacement does no write. Other replacements check the captured byte baseline and use the same synced sibling stage and atomic publication as Value transactions. After a successful replacement, its bytes become the baseline for any further replacement on that guard.
+
 ## Subscriptions and recovery
 
 - Windows signals directory changes for creates, deletes, renames, size, last-write time, or attributes. The worker subscribes before the initial read and rearms when signalled before sampling the file. Different files can wake the same directory's subscriptions. Callbacks compare the selected YAML value, so coalesced or duplicate hints, comments, and formatting-only saves cause no data callbacks if the data stays the same.
@@ -26,7 +32,7 @@
 
 ## Integration with yt-dlp-gui-v2
 
-A future v2-owned adapter should preserve its sparse settings codec, generated comments, unknown fields, and GUI/Host merge. The root `Value` API preserves data values. Exact generated text requires a codec boundary.
+v2 can keep its sparse settings codec, generated comments, unknown fields, and GUI/Host merge by using text transactions. The application supplies the encoded YAML and retains ownership of its schema and merge rules.
 
 v2's tool publication requires its authorization scope through the final filesystem operation. Its background maintenance waits on a document commit, resource release, process exit, cancellation, and deadline together. Any future integration needs equivalent event-driven behavior.
 

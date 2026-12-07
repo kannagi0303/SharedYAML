@@ -4,10 +4,11 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use crate::{
-    Error, Result, Transaction, Value,
+    Cancellation, Error, Result, Transaction, Value,
     transaction::deserialize_at,
     windows::{
         MutexGuard, create_stage, directory_key, discard_stage, file_identity, open_snapshot,
@@ -95,7 +96,95 @@ fn verify_document_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// An exclusive document writer that preserves caller-provided YAML text.
+/// A transaction retains the original bytes for conflict checks, even for an
+/// invalid file. Callers decide whether a damaged document may be recovered.
+pub struct TextTransaction {
+    reader: Reader,
+    stage: PathBuf,
+    baseline: Option<Vec<u8>>,
+    _guard: MutexGuard,
+    _scope: TransactionScope,
+}
+
+impl TextTransaction {
+    /// Return the original bytes without parsing or checking UTF-8.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.baseline.as_deref()
+    }
+
+    /// Return the latest snapshot as UTF-8, without parsing YAML.
+    pub fn text(&self) -> Result<Option<&str>> {
+        decode_snapshot(self.bytes())
+    }
+
+    /// Validate and atomically publish this exact UTF-8 YAML text.
+    /// A prior invalid file is replaced only after this explicit call.
+    /// A failed write leaves the previous snapshot available.
+    pub fn replace(&mut self, yaml: &str) -> Result<()> {
+        let bytes = yaml.as_bytes();
+        parse_snapshot(Some(bytes))?;
+        if self.bytes() == Some(bytes) {
+            return Ok(());
+        }
+        self.reader.commit(&self.stage, self.bytes(), bytes)?;
+        self.baseline = Some(bytes.to_vec());
+        Ok(())
+    }
+}
+
 impl Reader {
+    /// Read the current UTF-8 text without parsing YAML.
+    pub fn read_text(&self) -> Result<Option<String>> {
+        Ok(decode_snapshot(read_bytes(&self.path)?.as_deref())?.map(str::to_owned))
+    }
+
+    /// Acquire exclusive writer admission and retain the exact snapshot.
+    pub fn lock_text(&self) -> Result<TextTransaction> {
+        self.begin_text(|key| MutexGuard::acquire(key, false))?
+            .ok_or_else(|| io::Error::other("Directory writer mutex unavailable").into())
+    }
+
+    /// Try to acquire writer admission without waiting.
+    pub fn try_lock_text(&self) -> Result<Option<TextTransaction>> {
+        self.begin_text(|key| MutexGuard::acquire(key, true))
+    }
+
+    /// Wait for writer admission until the deadline or cancellation.
+    /// The deadline bounds mutex admission. The snapshot read follows admission.
+    pub fn lock_text_until(
+        &self,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> Result<Option<TextTransaction>> {
+        self.begin_text(|key| MutexGuard::acquire_until(key, deadline, cancellation))
+    }
+
+    fn begin_text(
+        &self,
+        admit: impl FnOnce(&str) -> io::Result<Option<MutexGuard>>,
+    ) -> Result<Option<TextTransaction>> {
+        let scope = TransactionScope::enter()?;
+        let Some(guard) = admit(&self.directory_key)? else {
+            return Ok(None);
+        };
+        let (stage, baseline) = self.begin_snapshot()?;
+        Ok(Some(TextTransaction {
+            reader: self.clone(),
+            stage,
+            baseline,
+            _guard: guard,
+            _scope: scope,
+        }))
+    }
+
+    fn begin_snapshot(&self) -> Result<(PathBuf, Option<Vec<u8>>)> {
+        let stage = self.path.with_file_name(STAGE_NAME);
+        remove_stage(&stage)?;
+        let bytes = read_bytes(&self.path)?;
+        Ok((stage, bytes))
+    }
+
     /// Read a committed value. An empty path selects the document root.
     pub fn get<T: DeserializeOwned>(&self, path: &[&str]) -> Result<Option<T>> {
         let snapshot = parse_snapshot(read_bytes(&self.path)?.as_deref())?;
@@ -141,23 +230,21 @@ impl Reader {
         _guard: MutexGuard,
         operation: impl FnOnce(&mut Transaction) -> Result<T>,
     ) -> Result<T> {
-        let stage = self.path.with_file_name(STAGE_NAME);
-        remove_stage(&stage)?;
-        let bytes = read_bytes(&self.path)?;
+        let (stage, bytes) = self.begin_snapshot()?;
         let before = parse_snapshot(bytes.as_deref())?;
         let mut tx = Transaction {
             root: before.clone(),
         };
         let output = operation(&mut tx)?;
         if let Some(root) = tx.root.filter(|root| before.as_ref() != Some(root)) {
-            self.commit(&stage, bytes.as_deref(), &root)?;
+            let yaml = yaml_serde::to_string(&root)?;
+            self.commit(&stage, bytes.as_deref(), yaml.as_bytes())?;
         }
         Ok(output)
     }
 
-    fn commit(&self, stage: &Path, baseline: Option<&[u8]>, root: &Value) -> Result<()> {
-        let yaml = yaml_serde::to_string(root)?;
-        let staged_for_rename = prepare_stage(stage, yaml.as_bytes())?;
+    fn commit(&self, stage: &Path, baseline: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
+        let staged_for_rename = prepare_stage(stage, bytes)?;
         let result = (|| -> Result<()> {
             // Keep a read handle that denies in-place writes through the
             // replace. Rename-based editors can still change the pathname.
@@ -230,13 +317,20 @@ fn prepare_stage(path: &Path, bytes: &[u8]) -> Result<File> {
     }
 }
 
+fn decode_snapshot(bytes: Option<&[u8]>) -> Result<Option<&str>> {
+    bytes
+        .map(|bytes| {
+            std::str::from_utf8(bytes)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+        })
+        .transpose()
+        .map_err(Error::from)
+}
+
 pub(crate) fn parse_snapshot(bytes: Option<&[u8]>) -> Result<Option<Value>> {
-    let Some(bytes) = bytes else {
-        return Ok(None);
-    };
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    Ok(Some(yaml_serde::from_str(text)?))
+    Ok(decode_snapshot(bytes)?
+        .map(yaml_serde::from_str)
+        .transpose()?)
 }
 
 pub(crate) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {

@@ -3,10 +3,15 @@ use std::{
     fs::{File, OpenOptions},
     io,
     marker::PhantomData,
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::{AsHandle, AsRawHandle},
+    },
     path::Path,
     ptr,
     rc::Rc,
+    time::Instant,
 };
 
 use windows_sys::Win32::{
@@ -18,12 +23,16 @@ use windows_sys::Win32::{
         GetFileInformationByHandleEx, SetFileInformationByHandle,
     },
     System::{
-        Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject},
+        Threading::{
+            CreateMutexW, INFINITE, ReleaseMutex, WaitForMultipleObjects, WaitForSingleObject,
+        },
         WindowsProgramming::{
             FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
         },
     },
 };
+
+use crate::Cancellation;
 
 pub(super) struct MutexGuard {
     handle: HANDLE,
@@ -32,6 +41,30 @@ pub(super) struct MutexGuard {
 
 impl MutexGuard {
     pub(super) fn acquire(key: &str, nonblocking: bool) -> io::Result<Option<Self>> {
+        Self::acquire_with_wait(key, if nonblocking { 0 } else { INFINITE }, None)
+    }
+
+    pub(super) fn acquire_until(
+        key: &str,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> io::Result<Option<Self>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let millis = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(u128::from(INFINITE - 1));
+        Self::acquire_with_wait(key, millis as u32, Some(cancellation))
+    }
+
+    fn acquire_with_wait(
+        key: &str,
+        timeout: u32,
+        cancellation: Option<&Cancellation>,
+    ) -> io::Result<Option<Self>> {
         let name: Vec<_> = format!("Global\\shared-yaml.v3.{key}.writer")
             .encode_utf16()
             .chain(Some(0))
@@ -40,9 +73,18 @@ impl MutexGuard {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let timeout = if nonblocking { 0 } else { INFINITE };
-        let wait = unsafe { WaitForSingleObject(handle, timeout) };
-        if matches!(wait, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+        let (wait, index) = if let Some(cancellation) = cancellation {
+            let handles = [cancellation.as_handle().as_raw_handle(), handle];
+            (
+                unsafe {
+                    WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout)
+                },
+                1,
+            )
+        } else {
+            (unsafe { WaitForSingleObject(handle, timeout) }, 0)
+        };
+        if wait == WAIT_OBJECT_0 + index || wait == WAIT_ABANDONED + index {
             return Ok(Some(Self {
                 handle,
                 _thread: PhantomData,
@@ -52,7 +94,7 @@ impl MutexGuard {
         unsafe {
             CloseHandle(handle);
         }
-        if wait == WAIT_TIMEOUT {
+        if wait == WAIT_TIMEOUT || (cancellation.is_some() && wait == WAIT_OBJECT_0) {
             Ok(None)
         } else {
             Err(error)

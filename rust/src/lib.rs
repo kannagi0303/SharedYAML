@@ -15,11 +15,13 @@ mod windows;
 mod windows_notify;
 
 #[cfg(windows)]
-pub use document::{Reader, open};
+pub use document::{Reader, TextTransaction, open};
 #[cfg(windows)]
 pub use transaction::Transaction;
 #[cfg(windows)]
 pub use watch::{Change, Subscription};
+#[cfg(windows)]
+pub use windows_notify::StopEvent as Cancellation;
 pub use yaml_serde::Value;
 
 /// Errors from document operations. A failed transaction publishes no
