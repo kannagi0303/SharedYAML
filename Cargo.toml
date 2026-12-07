@@ -5,7 +5,14 @@ edition = "2024"
 description = "Transactional YAML snapshots and cross-process change notifications on Windows"
 license = "MIT"
 readme = "README.md"
-publish = false
+publish = ["crates-io"]
+documentation = "https://docs.rs/shared-yaml"
+keywords = ["yaml", "transactions", "windows"]
+include = ["/src/**", "/spec/*.md", "/Cargo.toml", "/Cargo.lock", "/LICENSE.txt", "/README.md"]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
 
 [dependencies]
 serde = "1.0.229"

@@ -22,8 +22,8 @@ pub use transaction::Transaction;
 pub use watch::{Change, Subscription};
 pub use yaml_serde::Value;
 
-/// Errors from document operations. A returned transaction error leaves the
-/// previously committed document in place.
+/// Errors from document operations. A failed transaction publishes no
+/// changes through SharedYAML. External writers can still change the file.
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),

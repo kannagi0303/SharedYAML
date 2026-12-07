@@ -10,8 +10,8 @@ use crate::{
     Error, Result, Transaction, Value,
     transaction::deserialize_at,
     windows::{
-        MutexGuard, create_stage, directory_key, file_identity, open_snapshot, replace_snapshot,
-        stage_for_rename,
+        MutexGuard, create_stage, directory_key, discard_stage, file_identity, open_snapshot,
+        replace_snapshot, stage_for_rename,
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -157,14 +157,8 @@ impl Reader {
 
     fn commit(&self, stage: &Path, baseline: Option<&[u8]>, root: &Value) -> Result<()> {
         let yaml = yaml_serde::to_string(root)?;
-        let mut staged = create_stage(stage)?;
-        let written = staged
-            .write_all(yaml.as_bytes())
-            .and_then(|()| staged.sync_all());
+        let staged_for_rename = prepare_stage(stage, yaml.as_bytes())?;
         let result = (|| -> Result<()> {
-            written?;
-            let staged_for_rename = stage_for_rename(stage)?;
-            drop(staged);
             // Keep a read handle that denies in-place writes through the
             // replace. Rename-based editors can still change the pathname.
             let mut current = snapshot_handle(&self.path)?;
@@ -186,9 +180,53 @@ impl Reader {
             Ok(())
         })();
         if result.is_err() {
-            let _ = remove_stage(stage);
+            let _ = discard_stage(&staged_for_rename);
         }
         result
+    }
+}
+
+fn prepare_stage(path: &Path, bytes: &[u8]) -> Result<File> {
+    let mut writer = create_stage(path)?;
+    let identity = match writer
+        .write_all(bytes)
+        .and_then(|()| writer.sync_all())
+        .and_then(|()| file_identity(&writer))
+    {
+        Ok(identity) => identity,
+        Err(error) => {
+            let _ = discard_stage(&writer);
+            return Err(error.into());
+        }
+    };
+    drop(writer);
+
+    // Windows sharing cannot deny writes on the published handle while the
+    // writing handle is still open. Validate both identity and bytes across
+    // the handoff before the staged handle is allowed to publish.
+    let mut staged = stage_for_rename(path)?;
+    if file_identity(&staged)? != identity {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "YAML transaction stage was replaced",
+        )
+        .into());
+    }
+    let mut actual = Vec::new();
+    let read = (&mut staged)
+        .take(bytes.len() as u64 + 1)
+        .read_to_end(&mut actual);
+    match read {
+        Ok(_) if actual == bytes => Ok(staged),
+        result => {
+            let _ = discard_stage(&staged);
+            result?;
+            Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "YAML transaction stage contents changed",
+            )
+            .into())
+        }
     }
 }
 
@@ -211,12 +249,7 @@ fn snapshot_handle(path: &Path) -> Result<Option<File>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
-        return Err(Error::InvalidPath(
-            "Expected a regular file without a reparse point",
-        ));
-    }
+    verify_plain_metadata(&file.metadata()?)?;
     Ok(Some(file))
 }
 
@@ -231,22 +264,28 @@ fn read_handle(file: Option<&mut File>) -> Result<Option<Vec<u8>>> {
 
 fn verify_plain_file(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && metadata.file_attributes() & REPARSE_POINT == 0 => {
-            Ok(())
-        }
-        Ok(_) => Err(Error::InvalidPath(
-            "Expected a regular file without a reparse point",
-        )),
+        Ok(metadata) => verify_plain_metadata(&metadata),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
 
-fn remove_stage(path: &Path) -> Result<()> {
-    verify_plain_file(path)?;
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+fn verify_plain_metadata(metadata: &fs::Metadata) -> Result<()> {
+    if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+        return Err(Error::InvalidPath(
+            "Expected a regular file without a reparse point",
+        ));
     }
+    Ok(())
+}
+
+fn remove_stage(path: &Path) -> Result<()> {
+    let orphan = match stage_for_rename(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    verify_plain_metadata(&orphan.metadata()?)?;
+    discard_stage(&orphan)?;
+    Ok(())
 }

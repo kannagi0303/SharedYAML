@@ -12,8 +12,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::{
-        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FileIdInfo, FileRenameInfoEx,
+        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FileDispositionInfo, FileIdInfo, FileRenameInfoEx,
         GetFileInformationByHandleEx, SetFileInformationByHandle,
     },
     System::{
@@ -110,16 +111,38 @@ pub(super) fn open_snapshot(path: &Path) -> io::Result<File> {
 }
 
 pub(super) fn create_stage(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
+    OpenOptions::new()
+        .access_mode(FILE_GENERIC_WRITE | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .create_new(true)
+        .open(path)
 }
 
-// Open while the freshly created file is still held. The writing handle is
-// dropped before publishing so new readers never see an active writer.
+/// The writer must be closed before publication so snapshot readers can open
+/// the renamed document. This handle denies writes and allows read/delete sharing.
 pub(super) fn stage_for_rename(path: &Path) -> io::Result<File> {
     OpenOptions::new()
-        .access_mode(DELETE)
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
+}
+
+/// Mark only the file represented by this handle for removal on close.
+pub(super) fn discard_stage(file: &File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let removed = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            ptr::from_ref(&disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if removed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(super) fn replace_snapshot(source: &File, destination: &Path, exists: bool) -> io::Result<()> {
