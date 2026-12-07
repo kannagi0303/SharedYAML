@@ -2,23 +2,24 @@
 
 SharedYAML is a Windows library for reading, updating, and watching standard UTF-8 YAML files.
 
-![Two apps read, update, and watch the same YAML file. A text editor can also open and save it.](https://raw.githubusercontent.com/kannagi0303/SharedYAML/main/docs/shared-yaml-overview.png)
+![Two apps read, update, and watch the same YAML file. A text editor can also open and save it.](https://raw.githubusercontent.com/kannagi0303/SharedYAML/dcc4f22d94aa12660d050489eb334ae39dce2344/docs/shared-yaml-overview.png)
 
-## Use cases
+## Overview
 
-- **Settings in one app.** Read, set, or remove individual values. Use a transaction to save related changes together.
-- **Shared state across apps.** Rust and C# apps can read and update the same file. Watch the whole file or one value, including changes saved by a text editor.
-
-The apps share the file without a database server or a background service.
+- Simple YAML operations
+- Cross-process data access
+- Transactions & atomic writes
+- Real-time change notifications
+- File-level & value-level watching
+- External editor support
+- Standalone (no server required)
+- Human-readable YAML storage
 
 ## Quick Start
 
-Both examples save and read `music.volume` in `settings.yaml`.
-
 ### Rust
 
-- In a Rust project, run `cargo add shared-yaml`.
-- Put this in `src/main.rs` and run `cargo run`.
+[crates.io](https://crates.io/crates/shared-yaml)
 
 ```rust,no_run
 fn main() -> shared_yaml::Result<()> {
@@ -35,8 +36,7 @@ fn main() -> shared_yaml::Result<()> {
 
 ### C#
 
-- In a project targeting `net8.0-windows` or later, run `dotnet add package SharedYAML`.
-- Put this in `Program.cs` and run `dotnet run`.
+[NuGet.org](https://www.nuget.org/packages/SharedYAML)
 
 ```csharp
 using SharedYaml;
@@ -62,23 +62,19 @@ Console.WriteLine(volume.Value);
 | Read the original text | `file.read_text()` | `file.ReadText()` |
 | Save your own YAML text | `file.lock_text()`, then `replace()` | `file.WriteText()` or `file.LockText()`, then `Replace()` |
 
-- Use an empty key path for the whole file. The parent folder must exist.
+- Use an empty key path to select the whole file.
 - A missing key differs from YAML null. Rust returns `None` for a missing key. In C#, check `Found`.
-- Keep a subscription alive while you need updates. Drop it in Rust or dispose it in C# when done.
+- Keep the subscription while you need updates. Drop it in Rust. Dispose it in C#.
 
 ## Windows support
 
-- Use a local NTFS folder and run the apps under the same Windows account and sign-in session.
+- Use an existing folder on a local NTFS drive.
+- Run the apps under the same Windows account and sign-in session.
 - Transactions coordinate writes made through SharedYAML. A text editor can still save an older copy over newer changes.
 - Several writes can lead to one notification. Watchers report the latest valid value they read.
 - Value updates may change comments and formatting. Use the text API to save exact text.
 
-## Releases
-
-- Find the packages on [crates.io](https://crates.io/crates/shared-yaml) and [NuGet.org](https://www.nuget.org/packages/SharedYAML).
-- Pushes run checks. To publish, run [Rust crate](https://github.com/kannagi0303/SharedYAML/actions/workflows/rust-release.yml) or [C# NuGet package](https://github.com/kannagi0303/SharedYAML/actions/workflows/dotnet-release.yml) on `main` and select `publish`.
-
-## More information
+## Docs
 
 - [Rust API docs](https://docs.rs/shared-yaml)
 - [Storage rules](https://github.com/kannagi0303/SharedYAML/blob/main/spec/storage.md)
