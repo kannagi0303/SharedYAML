@@ -1,10 +1,10 @@
 # SharedYAML
 
-SharedYAML is a Rust and C# library for reading, updating, and watching standard UTF-8 YAML files.
+SharedYAML lets Rust and C# applications read, update, and watch the same UTF-8 YAML files on Windows, Linux, and macOS.
 
 ![Two apps read, update, and watch the same YAML file. A text editor can also open and save it.](https://raw.githubusercontent.com/kannagi0303/SharedYAML/dcc4f22d94aa12660d050489eb334ae39dce2344/docs/shared-yaml-overview.png)
 
-> Development API. Stop every 0.3.x writer before switching a directory to this version. Old and new writers use independent locks. The YAML data format is unchanged.
+> **Upgrading to 0.4.0** — Stop all 0.3.x writers before switching a shared directory to 0.4.0. The two versions use independent locks and can overwrite each other's changes. Existing YAML files need no conversion.
 
 ## Overview
 
@@ -19,9 +19,16 @@ SharedYAML is a Rust and C# library for reading, updating, and watching standard
 
 ## Quick Start
 
+These examples use [SharedYAML 0.4.0](https://github.com/kannagi0303/SharedYAML/releases/tag/v0.4.0). Check the version when installing from a package registry.
+
 ### Rust
 
-[crates.io](https://crates.io/crates/shared-yaml)
+To use the GitHub release directly, add this dependency to `Cargo.toml`.
+
+```toml
+[dependencies]
+shared-yaml = { git = "https://github.com/kannagi0303/SharedYAML.git", tag = "v0.4.0" }
+```
 
 ```rust,no_run
 fn main() -> shared_yaml::Result<()> {
@@ -38,7 +45,11 @@ fn main() -> shared_yaml::Result<()> {
 
 ### C#
 
-[NuGet.org](https://www.nuget.org/packages/SharedYAML)
+For .NET 8 or later, download the source archive from the release, extract it, and reference the library project.
+
+```sh
+dotnet add reference ../SharedYAML-0.4.0/dotnet/SharedYAML.csproj
+```
 
 ```csharp
 using SharedYaml;
@@ -69,19 +80,21 @@ A synchronous `tx` commits changes together after success. Rust `Err` and C# exc
 
 ## Migrating from 0.3.x
 
-- Replace `transaction` with `tx`, `remove` with `rm`, and `read_text` with `read`. Use lowercase in C#.
+- Replace `transaction` and `try_transaction` with `tx` and `try_tx`. Use `rm` for `remove` and `read` for `read_text`. Use the same lowercase names in C#.
 - Replace `lock_text` with `edit` and its `text` / `replace` methods with `read` / `write`. For unconditional full replacement use `file.write(yaml)` directly.
 - For timed admission use `edit_for(timeout, cancellation)` with a Rust Duration or C# TimeSpan. For an existing Rust deadline pass the remaining duration and stop retrying on expiry. Zero attempts immediate admission. Cancellation returns no editor in Rust and throws in C#.
 - C# callers can replace `ReadDocument()` with `get<YamlNode>([])` for the root. For `UpdateText` and `TryUpdateText`, use a scoped editor and call `write` only when the callback produces new text.
 
 ## Platform scope
 
-Windows NTFS has local interoperability tests. Linux and macOS have local filesystem implementations pending native verification. SMB and network shares are outside the supported scope. Use a stable, trusted folder under one account. Leave the empty `.shared-yaml.lock` file in place. Never copy, remove or replace it while writers may be active.
+[Native CI tests](https://github.com/kannagi0303/SharedYAML/actions/workflows/local-files.yml) cover Windows, Ubuntu Linux, and macOS. They verify Rust and C# writer exclusion, concurrent updates, change notifications, and recovery on local filesystems. SMB and other network shares remain unsupported.
+
+Use a stable, trusted directory under one account. Writers in the same directory share one empty `.shared-yaml.lock` file. Leave it in place, even after shutdown. External editors do not participate in the lock.
 
 ## Docs
 
-- [Rust API docs](https://docs.rs/shared-yaml)
-- [Storage rules](https://github.com/kannagi0303/SharedYAML/blob/main/spec/storage.md)
+- [Storage rules for 0.4.0](https://github.com/kannagi0303/SharedYAML/blob/v0.4.0/spec/storage.md)
+- [Rust package](https://crates.io/crates/shared-yaml) · [Rust API docs](https://docs.rs/shared-yaml) · [NuGet package](https://www.nuget.org/packages/SharedYAML)
 
 ## License
 

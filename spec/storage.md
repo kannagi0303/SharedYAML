@@ -2,7 +2,7 @@
 
 ## Scope
 
-Use an existing, stable local directory controlled by one account. Use ordinary files and a single spelling for each path. Exclude links, reparse points, aliases, moving directories, network filesystems and cloud synchronization. Windows NTFS has native test coverage. Linux and macOS need native verification. Older 0.3.x clients use [a different lock](windows-protocol.md). Stop **all** old writers before upgrading or reverting a shared directory.
+Use an existing, stable local directory controlled by one account. Use ordinary files and a single spelling for each path. Exclude links, reparse points, aliases, moving directories, network filesystems and cloud synchronization. Native interoperability tests cover local filesystems on Windows, Ubuntu Linux and macOS. Older 0.3.x clients use [a different lock](windows-protocol.md). Stop **all** old writers before upgrading or reverting a shared directory.
 
 ## Coordination
 

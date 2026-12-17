@@ -6,7 +6,7 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PackageId>SharedYAML</PackageId>
-    <Version>0.4.0-dev.1</Version>
+    <Version>0.4.0</Version>
     <Authors>kannagi0303</Authors>
     <Description>Shared YAML files with atomic local transactions and cross-process change notifications.</Description>
     <PackageTags>yaml;transactions;file-watcher</PackageTags>
