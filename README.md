@@ -17,15 +17,15 @@ SharedYAML lets Rust and C# applications read, update, and watch the same UTF-8 
 
 ## Quick Start
 
-These examples use a local checkout of SharedYAML beside your application.
+Use SharedYAML 0.4.1 in each application that writes to the same directory.
 
 ### Rust
 
-To use the GitHub release directly, add this dependency to `Cargo.toml`.
+Add the [crates.io package](https://crates.io/crates/shared-yaml/0.4.1) to `Cargo.toml`.
 
 ```toml
 [dependencies]
-shared-yaml = { path = "../SharedYAML/rust" }
+shared-yaml = "0.4.1"
 ```
 
 ```rust,no_run
@@ -43,10 +43,10 @@ fn main() -> shared_yaml::Result<()> {
 
 ### C#
 
-For .NET 8 or later, download the source archive from the release, extract it, and reference the library project.
+For .NET 8 or later, install [SharedYAML from NuGet](https://www.nuget.org/packages/SharedYAML/0.4.1).
 
 ```sh
-dotnet add reference ../SharedYAML/dotnet/SharedYAML.csproj
+dotnet add package SharedYAML --version 0.4.1
 ```
 
 ```csharp
@@ -78,7 +78,7 @@ A synchronous `tx` commits changes together after success. Rust `Err` and C# exc
 
 ## Platform scope
 
-[Native CI tests](https://github.com/kannagi0303/SharedYAML/actions/workflows/local-files.yml) cover Windows, Ubuntu Linux, and macOS. They verify Rust and C# writer exclusion, concurrent updates, change notifications, and recovery on local filesystems. SMB and other network shares remain unsupported.
+[Native CI tests](https://github.com/kannagi0303/SharedYAML/actions/workflows/local-files.yml) cover Windows, Ubuntu Linux, and macOS. They verify Rust and C# writer exclusion, concurrent updates, change notifications, and recovery on local filesystems. On Windows, the tests also cover FAT32 and exFAT volumes, including notifications after file deletion and recreation. On these volumes, an open reader can prevent replacement. SMB and other network shares remain unsupported.
 
 Use a stable, trusted directory under one account. Writers in the same directory take turns, even for different YAML files. SharedYAML creates no lock file. It uses a named mutex on Windows and locks the parent directory directly on Linux and macOS. External editors do not participate.
 
