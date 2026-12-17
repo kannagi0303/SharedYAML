@@ -9,6 +9,7 @@ mod watch;
 mod windows;
 #[cfg(windows)]
 mod windows_cancel;
+#[cfg_attr(windows, path = "windows_writer.rs")]
 mod writer;
 
 pub use document::{Reader, TextTransaction, open};

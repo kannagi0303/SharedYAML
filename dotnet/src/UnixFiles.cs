@@ -8,29 +8,20 @@ namespace SharedYaml;
 internal static class UnixFiles
 {
     // Use native open so FileStream sharing flags cannot take an implicit flock.
-    private static SafeFileHandle? Open(string path, bool writer)
+    private static SafeFileHandle? Open(string path, bool directory)
     {
         bool mac = OperatingSystem.IsMacOS();
-        // O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, plus O_RDWR for the lock.
+        // O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, plus O_DIRECTORY for the lock.
         int flags = mac ? 0x1000104 : 0xA0800;
-        if (writer) flags |= 2;
+        if (directory) flags |= mac ? 0x100000 : 0x10000;
         int fd = open(path, flags);
-        if (writer && fd < 0 && Marshal.GetLastPInvokeError() == 2)
-        {
-            // Let the runtime supply the variadic create mode (macOS ARM64 ABI).
-            try
-            {
-                using var created = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
-            }
-            catch (IOException) when (File.Exists(path)) { }
-            fd = open(path, flags);
-        }
         if (fd < 0)
         {
-            if (!writer && Marshal.GetLastPInvokeError() == 2) return null;
+            if (!directory && Marshal.GetLastPInvokeError() == 2) return null;
             throw Failure("Open YAML file");
         }
         var handle = new SafeFileHandle((IntPtr)fd, true);
+        if (directory) return handle;
         try
         {
             if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0
@@ -45,7 +36,7 @@ internal static class UnixFiles
         }
     }
 
-    internal static SafeFileHandle OpenLock(string path) => Open(path, true)!;
+    internal static SafeFileHandle OpenDirectory(string path) => Open(path, true)!;
     internal static SafeFileHandle? OpenSnapshot(string path) => Open(path, false);
 
     internal static void Publish(string path, byte[]? baseline, byte[] proposed, Func<byte[]?> read)

@@ -19,12 +19,10 @@ internal static class WindowsFiles
     private const int FileDispositionInfo = 4;
     private const int FileAttributeTagInfo = 9;
     private const int FileIdInfo = 18;
+    private const int FileRenameInfo = 3;
     private const int FileRenameInfoEx = 22;
 
     internal readonly record struct Identity(ulong Volume, Guid Id);
-
-    internal static SafeFileHandle OpenLock(string path) =>
-        OpenRegular(path, GenericRead | GenericWrite, (uint)FileShare.ReadWrite, 4)!;
 
     internal static SafeFileHandle OpenDirectory(string path)
     {
@@ -84,7 +82,13 @@ internal static class WindowsFiles
         fixed (byte* data = buffer)
         {
             if (!GetFileInformationByHandleEx(handle, FileIdInfo, data, (uint)buffer.Length))
-                throw Failure("Read file identity");
+            {
+                if (Marshal.GetLastPInvokeError() is not (1 or 50 or 87)) throw Failure("Read file identity");
+                if (!GetFileInformationByHandle(handle, out var info)) throw Failure("Read legacy file identity");
+                buffer.Clear();
+                BinaryPrimitives.WriteUInt64LittleEndian(buffer, info.Volume);
+                BinaryPrimitives.WriteUInt64LittleEndian(buffer[8..], ((ulong)info.High << 32) | info.Low);
+            }
         }
         return new Identity(BinaryPrimitives.ReadUInt64LittleEndian(buffer), new Guid(buffer[8..]));
     }
@@ -99,18 +103,22 @@ internal static class WindowsFiles
             throw new IOException($"Expected a regular file without reparse points: {path}");
     }
 
-    internal static unsafe void Rename(SafeFileHandle stage, string path, bool exists)
+    internal static unsafe void Rename(SafeFileHandle stage, string path, SafeFileHandle? current)
     {
+        if (!GetVolumeInformationByHandleW(stage, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, out uint flags, IntPtr.Zero, 0))
+            throw Failure("Read volume capabilities");
+        bool posix = (flags & 0x400) != 0; // FILE_SUPPORTS_POSIX_UNLINK_RENAME
+        if (!posix) current?.Dispose(); // Classic rename requires a closed destination.
         int lengthOffset = IntPtr.Size * 2;
         int nameOffset = lengthOffset + sizeof(uint);
         var name = Encoding.Unicode.GetBytes(path);
         var buffer = new byte[Math.Max(IntPtr.Size == 8 ? 24 : 16, nameOffset + name.Length + sizeof(char))];
-        BinaryPrimitives.WriteUInt32LittleEndian(buffer, exists ? 3u : 0u);
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer, current is null ? 0u : posix ? 3u : 1u);
         BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(lengthOffset), (uint)name.Length);
         name.CopyTo(buffer, nameOffset);
         fixed (byte* data = buffer)
         {
-            if (!SetFileInformationByHandle(stage, FileRenameInfoEx, data, (uint)buffer.Length))
+            if (!SetFileInformationByHandle(stage, posix ? FileRenameInfoEx : FileRenameInfo, data, (uint)buffer.Length))
                 throw Failure($"Replace {path}");
         }
     }
@@ -142,6 +150,22 @@ internal static class WindowsFiles
         var cause = new Win32Exception(Marshal.GetLastPInvokeError());
         return new IOException($"{operation}: {cause.Message}", cause);
     }
+
+    // BY_HANDLE_FILE_INFORMATION
+    [StructLayout(LayoutKind.Explicit, Size = 52)]
+    private struct LegacyInfo
+    {
+        [FieldOffset(28)] public uint Volume;
+        [FieldOffset(44)] public uint High;
+        [FieldOffset(48)] public uint Low;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file, out LegacyInfo info);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    private static extern bool GetVolumeInformationByHandleW(SafeFileHandle file, IntPtr name, uint length,
+        IntPtr serial, IntPtr maxComponent, out uint flags, IntPtr fileSystem, uint size);
 
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,

@@ -5,6 +5,12 @@ fn main() -> shared_yaml::Result<()> {
     let args: Vec<_> = env::args_os().collect();
     let path = Path::new(&args[2]).join("settings.yaml");
     let reader = open(&path)?;
+    if args[1] == "export" {
+        reader.write("# portable\r\nname: 繁體中文 🎵\r\ncount: 7\r\n")?;
+        drop(reader);
+        assert_eq!(std::fs::read_dir(&args[2])?.count(), 1);
+        return Ok(());
+    }
     if args[1] == "busy" {
         assert!(reader.try_edit()?.is_none());
         return Ok(());

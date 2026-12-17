@@ -17,7 +17,7 @@ SharedYAML lets Rust and C# applications read, update, and watch the same UTF-8 
 
 ## Quick Start
 
-These examples use [SharedYAML 0.4.0](https://github.com/kannagi0303/SharedYAML/releases/tag/v0.4.0). Check the version when installing from a package registry.
+These examples use a local checkout of SharedYAML beside your application.
 
 ### Rust
 
@@ -25,7 +25,7 @@ To use the GitHub release directly, add this dependency to `Cargo.toml`.
 
 ```toml
 [dependencies]
-shared-yaml = { git = "https://github.com/kannagi0303/SharedYAML.git", tag = "v0.4.0" }
+shared-yaml = { path = "../SharedYAML/rust" }
 ```
 
 ```rust,no_run
@@ -46,7 +46,7 @@ fn main() -> shared_yaml::Result<()> {
 For .NET 8 or later, download the source archive from the release, extract it, and reference the library project.
 
 ```sh
-dotnet add reference ../SharedYAML-0.4.0/dotnet/SharedYAML.csproj
+dotnet add reference ../SharedYAML/dotnet/SharedYAML.csproj
 ```
 
 ```csharp
@@ -80,7 +80,9 @@ A synchronous `tx` commits changes together after success. Rust `Err` and C# exc
 
 [Native CI tests](https://github.com/kannagi0303/SharedYAML/actions/workflows/local-files.yml) cover Windows, Ubuntu Linux, and macOS. They verify Rust and C# writer exclusion, concurrent updates, change notifications, and recovery on local filesystems. SMB and other network shares remain unsupported.
 
-Use a stable, trusted directory under one account. Writers in the same directory share one empty `.shared-yaml.lock` file. Leave it in place, even after shutdown. External editors do not participate in the lock.
+Use a stable, trusted directory under one account. Writers in the same directory take turns, even for different YAML files. SharedYAML creates no lock file. It uses a named mutex on Windows and locks the parent directory directly on Linux and macOS. External editors do not participate.
+
+After closing all applications using the settings, move just the UTF-8 YAML file to a writable local directory on another supported platform and call `open` with its new path. Application-specific values such as absolute paths may still need adjustment. During a save, a temporary `.pending` file may appear. It is never needed for transfer.
 
 ## Docs
 

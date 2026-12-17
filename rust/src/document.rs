@@ -87,7 +87,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Reader> {
 
 fn verify_document_name(name: &str) -> Result<()> {
     let lower = name.to_lowercase();
-    if lower == crate::writer::LOCK_NAME
+    if lower == ".shared-yaml.lock"
         || name.contains(':')
         || name.ends_with(['.', ' '])
         || (lower.starts_with(STAGE_PREFIX) && lower.ends_with(STAGE_SUFFIX))
@@ -175,7 +175,7 @@ impl Reader {
         admit: impl FnOnce(&Path) -> io::Result<Option<Writer>>,
     ) -> Result<Option<TextTransaction>> {
         let scope = TransactionScope::enter()?;
-        let Some(guard) = admit(&self.path)? else {
+        let Some(guard) = admit(self.path.parent().expect("validated parent"))? else {
             return Ok(None);
         };
         let (stage, baseline) = self.begin_snapshot()?;
@@ -259,8 +259,8 @@ impl Reader {
     fn commit(&self, stage: &Path, baseline: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
         let staged_for_rename = prepare_stage(stage, bytes)?;
         let result = (|| -> Result<()> {
-            // Keep a read handle that denies in-place writes through the
-            // replace. Rename-based editors can still change the pathname.
+            // Keep a read handle that denies in-place writes through a
+            // POSIX replace. Rename-based editors can still change the pathname.
             let mut current = snapshot_handle(&self.path)?;
             if read_handle(current.as_mut())?.as_deref() != baseline {
                 return Err(Error::Conflict);
@@ -271,7 +271,7 @@ impl Reader {
                     return Err(Error::Conflict);
                 }
             }
-            match replace_snapshot(&staged_for_rename, &self.path, current.is_some()) {
+            match replace_snapshot(&staged_for_rename, &self.path, current) {
                 Err(error) if baseline.is_none() && error.kind() == ErrorKind::AlreadyExists => {
                     return Err(Error::Conflict);
                 }

@@ -34,7 +34,12 @@ fn main() -> shared_yaml::Result<()> {
         return Ok(());
     }
 
-    assert!(open(path.with_file_name(".shared-yaml.lock")).is_err());
+    let lock_path = path.with_file_name(".shared-yaml.lock");
+    assert!(open(&lock_path).is_err());
+    assert!(!lock_path.try_exists()?);
+    let sibling_dir = path.with_file_name("other-directory");
+    fs::create_dir(&sibling_dir)?;
+    let independent = open(sibling_dir.join("settings.yaml"))?;
     let other = open(path.with_file_name("song.yaml"))?;
     other.write("# keep\ncover: old\nempty: null\n")?;
     let initial = other.read()?;
@@ -59,11 +64,13 @@ fn main() -> shared_yaml::Result<()> {
     assert_eq!(other.read()?, initial);
     {
         let mut guard = other.edit()?;
+        assert!(!lock_path.try_exists()?);
         guard.write("cover: published\n")?;
         assert_eq!(guard.read()?, Some("cover: published\n"));
         assert_eq!(other.read()?.as_deref(), guard.read()?);
         let peer = reader.clone();
         std::thread::spawn(move || -> shared_yaml::Result<()> {
+            assert!(independent.try_edit()?.is_some());
             assert_eq!(peer.try_tx::<()>(|_| panic!("busy callback ran"))?, None);
             assert!(peer.try_edit()?.is_none());
             let cancel = shared_yaml::Cancellation::new()?;
@@ -136,6 +143,8 @@ fn main() -> shared_yaml::Result<()> {
         events.recv_timeout(wait).unwrap(),
         Change::Snapshot(Some(Value::from(121u64)))
     );
+    assert!(!lock_path.try_exists()?);
+    assert_eq!(fs::read_dir(sibling_dir)?.count(), 0);
     println!("Archive consumer verified 120 cross-process writes and an external save.");
     Ok(())
 }

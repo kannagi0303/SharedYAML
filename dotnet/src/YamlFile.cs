@@ -12,13 +12,13 @@ public sealed partial class YamlFile
     [ThreadStatic] private static bool inTransaction;
     private readonly string path;
     private readonly string stagePath;
-    private readonly string lockPath;
+    private readonly string directory;
 
     private YamlFile(string path, string directory)
     {
         this.path = path;
         stagePath = Path.Combine(directory, ".shared-yaml-v4.pending");
-        lockPath = Path.Combine(directory, WriterLock.Name);
+        this.directory = directory;
     }
 
     /// <summary>Open a file by path. A missing file is created on the first write.</summary>
@@ -94,11 +94,11 @@ public sealed partial class YamlFile
             throw new InvalidOperationException("Nested SharedYAML transactions are not supported.");
         cancellationToken.ThrowIfCancellationRequested();
         inTransaction = true;
-        SafeFileHandle? writer = null;
+        IDisposable? writer = null;
         bool transferred = false;
         try
         {
-            writer = WriterLock.Acquire(lockPath, timeout, cancellationToken);
+            writer = WriterLock.Acquire(directory, timeout, cancellationToken);
             if (writer is null) return null;
             if (OperatingSystem.IsWindows())
             {
@@ -115,10 +115,10 @@ public sealed partial class YamlFile
         }
     }
 
-    internal static void ReleaseWriter(SafeFileHandle? writer)
+    internal static void ReleaseWriter(IDisposable? writer)
     {
-        writer?.Dispose();
-        inTransaction = false;
+        try { writer?.Dispose(); }
+        finally { inTransaction = false; }
     }
 
     internal byte[] ReplaceText(byte[]? baseline, string yaml)
@@ -174,7 +174,7 @@ public sealed partial class YamlFile
             }
             try
             {
-                WindowsFiles.Rename(staged, path, current is not null);
+                WindowsFiles.Rename(staged, path, current);
             }
             catch (IOException error) when (current is null
                 && error.InnerException is Win32Exception { NativeErrorCode: 80 or 183 })
@@ -236,7 +236,7 @@ public sealed partial class YamlFile
 
     private static void VerifyName(string name)
     {
-        if (name.Equals(WriterLock.Name, StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(name) || name.Contains(':') || name.EndsWith('.') || name.EndsWith(' ')
+        if (name.Equals(".shared-yaml.lock", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(name) || name.Contains(':') || name.EndsWith('.') || name.EndsWith(' ')
             || (name.StartsWith(".shared-yaml-", StringComparison.OrdinalIgnoreCase)
                 && name.EndsWith(".pending", StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Invalid or reserved YAML filename.", nameof(name));

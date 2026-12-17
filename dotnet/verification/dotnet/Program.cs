@@ -31,14 +31,35 @@ static void Require(bool condition, string reason)
     if (!condition) throw new Exception(reason);
 }
 
+if (args[0] == "import")
+{
+    var sources = Directory.GetDirectories(args[1]);
+    Require(sources.Length == 3, "Missing platform export.");
+    foreach (string source in sources)
+    {
+        Console.WriteLine($"Opening {Path.GetFileName(source)}");
+        var settings = Path.Combine(source, "settings.yaml");
+        var imported = YamlFile.open(settings);
+        const string original = "# portable\r\nname: 繁體中文 🎵\r\ncount: 7\r\n";
+        Require(imported.read() == original && imported.get<string>(["name"]).Value == "繁體中文 🎵", "Changed export.");
+        imported.write(original.Replace("7", "8"));
+        Require(YamlFile.open(settings).get<int>(["count"]).Value == 8 && imported.read() == original.Replace("7", "8"),
+            "Cannot continue editing on destination.");
+        Require(Directory.GetFileSystemEntries(source).Length == 1, "Unexpected sidecar.");
+    }
+    return;
+}
+
 var root = args[1];
 var path = Path.Combine(root, "settings.yaml");
 var file = YamlFile.open(path);
+var lockPath = Path.Combine(root, ".shared-yaml.lock");
 Require(file.read() is null, "Expected a missing file.");
 using (var guard = file.edit())
 using (var busy = Process.Start(new ProcessStartInfo(args[2])
     { UseShellExecute = false, ArgumentList = { "busy", root } })!)
 {
+    Require(!File.Exists(lockPath), "C# created a lock file during admission.");
     Require(busy.WaitForExit(10000) && busy.ExitCode == 0, "Rust missed the C# lock.");
 }
 using (var rustHolder = Process.Start(new ProcessStartInfo(args[2])
@@ -47,6 +68,7 @@ using (var rustHolder = Process.Start(new ProcessStartInfo(args[2])
     try
     {
         Require(SpinWait.SpinUntil(() => File.Exists(Path.Combine(root, "rust-ready")), 10000), "Rust lock timeout.");
+        Require(!File.Exists(lockPath), "Rust created a lock file during admission.");
         Require(file.try_edit() is null, "C# missed the Rust lock.");
         Require(!file.try_tx<int>(_ => throw new Exception("Busy callback ran"), out _), "Busy transaction entered.");
     }
@@ -55,6 +77,18 @@ using (var rustHolder = Process.Start(new ProcessStartInfo(args[2])
         if (!rustHolder.HasExited) rustHolder.Kill();
         Require(rustHolder.WaitForExit(10000), "Rust holder did not exit.");
     }
+}
+if (args[0] == "portable")
+{
+    file.write("count: 0\n");
+    file.write("count: 1\n");
+    using var child = Process.Start(new ProcessStartInfo(args[2])
+        { UseShellExecute = false, ArgumentList = { "increment", root } })!;
+    Require(child.WaitForExit(30000) && child.ExitCode == 0, "Rust replacement failed.");
+    Require(file.get<int>(["count"]).Value == 31, "Wrong count after replacement.");
+    Require(!File.Exists(lockPath) && Directory.GetFileSystemEntries(root).Length == 2,
+        "Expected only the YAML and the test readiness marker.");
+    return;
 }
 using var events = new BlockingCollection<YamlTextChange>();
 using var watch = file.watch(events.Add);
@@ -285,4 +319,5 @@ finally
 {
     if (!holder.HasExited) holder.Kill();
 }
+Require(!File.Exists(lockPath), "An operation left a lock file.");
 Console.WriteLine("Typed operations and mixed mappings, 64-bit boundaries, rollback, aliases, writer guards, value subscriptions, and abandoned-writer recovery passed.");

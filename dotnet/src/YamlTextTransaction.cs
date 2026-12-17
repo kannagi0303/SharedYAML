@@ -1,5 +1,3 @@
-using Microsoft.Win32.SafeHandles;
-
 namespace SharedYaml;
 
 /// <summary>A thread-bound writer with an exact byte snapshot for custom codecs and explicit recovery.</summary>
@@ -7,10 +5,10 @@ public sealed class YamlTextTransaction : IDisposable
 {
     private readonly YamlFile file;
     private readonly int context = Environment.CurrentManagedThreadId;
-    private SafeFileHandle? writer;
+    private IDisposable? writer;
     private byte[]? baseline;
 
-    internal YamlTextTransaction(YamlFile file, SafeFileHandle writer, byte[]? baseline)
+    internal YamlTextTransaction(YamlFile file, IDisposable writer, byte[]? baseline)
     {
         this.file = file;
         this.writer = writer;

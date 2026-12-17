@@ -34,3 +34,46 @@ jobs:
           $probe = "target/interop/debug/shared-yaml-nuget-rust-probe"
           if ($IsWindows) { $probe += ".exe" }
           dotnet run --project dotnet/verification/dotnet/Probe.csproj -- verify $fixture.FullName (Resolve-Path $probe).Path
+      - name: Export only the YAML after shutdown
+        shell: pwsh
+        run: |
+          $folder = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'export')
+          $probe = "target/interop/debug/shared-yaml-nuget-rust-probe"
+          if ($IsWindows) { $probe += ".exe" }
+          & $probe export $folder.FullName
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: settings-${{ matrix.os }}
+          path: ${{ runner.temp }}/export/settings.yaml
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify FAT32
+        if: runner.os == 'Windows'
+        run: ./.github/test-portable-volume.ps1 FAT32
+      - name: Verify exFAT
+        if: always() && runner.os == 'Windows'
+        run: ./.github/test-portable-volume.ps1 exFAT
+
+  portable:
+    needs: interop
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: settings-*
+          path: ${{ runner.temp }}/import
+      - name: Read and update exports from all three platforms
+        shell: pwsh
+        run: dotnet run --project dotnet/verification/dotnet/Probe.csproj -- import (Join-Path $env:RUNNER_TEMP 'import')
