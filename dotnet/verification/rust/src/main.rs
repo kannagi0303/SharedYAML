@@ -1,10 +1,48 @@
-use shared_yaml::{Value, open};
+use shared_yaml::{Change, Value, open};
 use std::{env, path::Path};
 
 fn main() -> shared_yaml::Result<()> {
     let args: Vec<_> = env::args_os().collect();
     let path = Path::new(&args[2]).join("settings.yaml");
     let reader = open(&path)?;
+    if args[1] == "watch-portable" {
+        // Acknowledge each observed state over stdout, outside the watched directory.
+        let (send, events) = std::sync::mpsc::channel();
+        let _watch = reader.watch(&["count"], move |change| {
+            let _ = send.send(change);
+        })?;
+        let next = || {
+            events
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .unwrap()
+        };
+        assert_eq!(next(), Change::Snapshot(Some(Value::from(31u64))));
+        println!("ready");
+        let changed = |before: Option<u64>, after: Option<u64>| {
+            assert_eq!(
+                next(),
+                Change::Changed {
+                    previous: before.map(Value::from),
+                    current: after.map(Value::from),
+                }
+            );
+        };
+        changed(Some(31), Some(32));
+        println!("updated");
+        assert!(matches!(next(), Change::Invalidated(_)));
+        println!("invalid");
+        changed(Some(32), Some(33));
+        println!("recovered");
+        changed(Some(33), None);
+        println!("deleted");
+        let mut ack = String::new();
+        std::io::stdin().read_line(&mut ack)?;
+        assert_eq!(ack.trim(), "recreate");
+        reader.write("count: 34\n")?;
+        changed(None, Some(34));
+        println!("recreated");
+        return Ok(());
+    }
     if args[1] == "export" {
         reader.write("# portable\r\nname: 繁體中文 🎵\r\ncount: 7\r\n")?;
         drop(reader);

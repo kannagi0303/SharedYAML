@@ -86,6 +86,48 @@ if (args[0] == "portable")
         { UseShellExecute = false, ArgumentList = { "increment", root } })!;
     Require(child.WaitForExit(30000) && child.ExitCode == 0, "Rust replacement failed.");
     Require(file.get<int>(["count"]).Value == 31, "Wrong count after replacement.");
+    using var notifications = new BlockingCollection<YamlTextChange>();
+    using var subscription = file.watch(notifications.Add);
+    Next(notifications, e => e.Kind == YamlTextChangeKind.Snapshot && e.Text == "count: 31\n");
+    using var observer = Process.Start(new ProcessStartInfo(args[2])
+    {
+        UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardInput = true,
+        ArgumentList = { "watch-portable", root }
+    })!;
+    try
+    {
+        void Expect(string state, YamlTextChangeKind kind, string? text)
+        {
+            Next(notifications, e => e.Kind == kind && e.Text == text);
+            Acknowledge(state);
+        }
+
+        void Acknowledge(string state)
+        {
+            var line = observer.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+            Require(line == state, $"Expected Rust notification {state}, received {line ?? "EOF"}.");
+        }
+
+        Acknowledge("ready");
+        file.write("count: 32\n");
+        Expect("updated", YamlTextChangeKind.Changed, "count: 32\n");
+        File.WriteAllText(path, "count: [");
+        Expect("invalid", YamlTextChangeKind.Invalidated, null);
+        var replacement = Path.Combine(root, "external.tmp");
+        File.WriteAllText(replacement, "count: 33\n");
+        File.Move(replacement, path, true);
+        Expect("recovered", YamlTextChangeKind.Changed, "count: 33\n");
+        File.Delete(path);
+        Expect("deleted", YamlTextChangeKind.Changed, null);
+        observer.StandardInput.WriteLine("recreate");
+        Expect("recreated", YamlTextChangeKind.Changed, "count: 34\n");
+        Require(observer.WaitForExit(10000) && observer.ExitCode == 0, "Rust observer failed.");
+        Console.WriteLine("Both watchers observed update, invalid YAML, recovery, deletion and recreation.");
+    }
+    finally
+    {
+        if (!observer.HasExited) observer.Kill();
+    }
     Require(!File.Exists(lockPath) && Directory.GetFileSystemEntries(root).Length == 2,
         "Expected only the YAML and the test readiness marker.");
     return;
