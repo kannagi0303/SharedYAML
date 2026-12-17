@@ -9,10 +9,10 @@ public sealed class YamlTransaction
     internal YamlTransaction(YamlNode? root) => Root = root;
 
     /// <summary>Read a value. An empty path selects the whole document.</summary>
-    public YamlLookup<T> Get<T>(IReadOnlyList<string> path) => YamlValues.ConvertTo<T>(YamlValues.Find(Root, path));
+    public YamlLookup<T> get<T>(IReadOnlyList<string> path) => YamlValues.ConvertTo<T>(YamlValues.Find(Root, path));
 
     /// <summary>Set a value, creating missing mapping ancestors.</summary>
-    public void Set<T>(IReadOnlyList<string> path, T value)
+    public void set<T>(IReadOnlyList<string> path, T value)
     {
         ArgumentNullException.ThrowIfNull(path);
         var node = YamlValues.From(value);
@@ -39,7 +39,7 @@ public sealed class YamlTransaction
     }
 
     /// <summary>Remove a mapping entry. The root cannot be removed.</summary>
-    public bool Remove(IReadOnlyList<string> path)
+    public bool rm(IReadOnlyList<string> path)
     {
         ArgumentNullException.ThrowIfNull(path);
         if (path.Count == 0) throw new ArgumentException("The document root cannot be removed.", nameof(path));
@@ -63,25 +63,25 @@ public sealed class YamlTransaction
 public sealed partial class YamlFile
 {
     /// <summary>Read a typed value at a literal mapping path.</summary>
-    public YamlLookup<T> Get<T>(IReadOnlyList<string> path) =>
+    public YamlLookup<T> get<T>(IReadOnlyList<string> path) =>
         YamlValues.ConvertTo<T>(YamlValues.Find(ReadDocument()?.RootNode, path));
 
     /// <summary>Save a value at a literal mapping path.</summary>
-    public void Set<T>(IReadOnlyList<string> path, T value) => Transaction(tx => { tx.Set(path, value); return true; });
+    public void set<T>(IReadOnlyList<string> path, T value) => tx(tx => { tx.set(path, value); return true; });
 
     /// <summary>Remove a mapping entry and return whether it existed.</summary>
-    public bool Remove(IReadOnlyList<string> path) => Transaction(tx => tx.Remove(path));
+    public bool rm(IReadOnlyList<string> path) => tx(tx => tx.rm(path));
 
     /// <summary>Run a transaction. Exceptions discard changes made by the callback.</summary>
     /// <remarks>Complete the callback synchronously. The writer lock belongs to the calling thread.</remarks>
-    public TResult Transaction<TResult>(Func<YamlTransaction, TResult> update, CancellationToken cancellationToken = default)
+    public TResult tx<TResult>(Func<YamlTransaction, TResult> update, CancellationToken cancellationToken = default)
     {
         TryTransactionCore(update, out var result, false, cancellationToken);
         return result!;
     }
 
     /// <summary>Run a transaction if the writer lock is available immediately.</summary>
-    public bool TryTransaction<TResult>(Func<YamlTransaction, TResult> update, out TResult? result,
+    public bool try_tx<TResult>(Func<YamlTransaction, TResult> update, out TResult? result,
         CancellationToken cancellationToken = default) =>
         TryTransactionCore(update, out result, true, cancellationToken);
 

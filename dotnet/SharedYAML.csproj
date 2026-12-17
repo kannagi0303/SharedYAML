@@ -1,15 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PackageId>SharedYAML</PackageId>
-    <Version>0.3.3</Version>
+    <Version>0.4.0-dev.1</Version>
     <Authors>kannagi0303</Authors>
-    <Description>Shared YAML files with atomic Windows transactions and cross-process change notifications.</Description>
-    <PackageTags>yaml;windows;transactions;file-watcher</PackageTags>
+    <Description>Shared YAML files with atomic local transactions and cross-process change notifications.</Description>
+    <PackageTags>yaml;transactions;file-watcher</PackageTags>
     <RepositoryUrl>https://github.com/kannagi0303/SharedYAML</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

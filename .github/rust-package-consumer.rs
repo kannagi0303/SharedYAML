@@ -4,11 +4,29 @@ use shared_yaml::{Change, Value, open};
 
 fn main() -> shared_yaml::Result<()> {
     let args: Vec<_> = env::args_os().collect();
+    if args.len() < 3 || args[1] != "increment" && args[1] != "verify" {
+        let root = env::temp_dir().join(format!(
+            "shared-yaml-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root)?;
+        let result = Command::new(env::current_exe()?)
+            .arg("verify")
+            .arg(&root)
+            .status()?;
+        assert!(result.success());
+        fs::remove_dir_all(root)?;
+        return Ok(());
+    }
     let path = Path::new(&args[2]).join("settings.yaml");
     let reader = open(&path)?;
     if args[1] == "increment" {
         for _ in 0..30 {
-            reader.transaction(|tx| {
+            open(&path)?.tx(|tx| {
                 let count = tx.get::<u64>(&["count"])?.unwrap_or_default();
                 tx.set(&["count"], count + 1)
             })?;
@@ -16,6 +34,49 @@ fn main() -> shared_yaml::Result<()> {
         return Ok(());
     }
 
+    assert!(open(path.with_file_name(".shared-yaml.lock")).is_err());
+    let other = open(path.with_file_name("song.yaml"))?;
+    other.write("# keep\ncover: old\nempty: null\n")?;
+    let initial = other.read()?;
+    assert_eq!(other.get::<Value>(&["empty"])?, Some(Value::Null));
+    assert_eq!(other.get::<Value>(&["missing"])?, None);
+    assert!(!other.tx(|tx| {
+        if tx.get::<String>(&["cover"])?.as_deref() != Some("expected") {
+            return Ok(false);
+        }
+        tx.set(&["cover"], "new")?;
+        Ok(true)
+    })?);
+    assert_eq!(other.read()?, initial);
+    assert!(
+        other
+            .tx::<()>(|tx| {
+                tx.set(&["cover"], "new")?;
+                Err(shared_yaml::Error::Conflict)
+            })
+            .is_err()
+    );
+    assert_eq!(other.read()?, initial);
+    {
+        let mut guard = other.edit()?;
+        guard.write("cover: published\n")?;
+        assert_eq!(guard.read()?, Some("cover: published\n"));
+        assert_eq!(other.read()?.as_deref(), guard.read()?);
+        let peer = reader.clone();
+        std::thread::spawn(move || -> shared_yaml::Result<()> {
+            assert_eq!(peer.try_tx::<()>(|_| panic!("busy callback ran"))?, None);
+            assert!(peer.try_edit()?.is_none());
+            let cancel = shared_yaml::Cancellation::new()?;
+            assert!(peer.edit_for(Duration::from_millis(30), &cancel)?.is_none());
+            cancel.stop();
+            assert!(peer.edit_for(Duration::from_secs(1), &cancel)?.is_none());
+            Ok(())
+        })
+        .join()
+        .unwrap()?;
+    }
+    assert!(reader.try_edit()?.is_some());
+    assert!(other.rm(&["cover"])?);
     let (sender, events) = mpsc::channel();
     let _subscription = reader.watch(&["count"], move |event| {
         let _ = sender.send(event);
@@ -61,6 +122,19 @@ fn main() -> shared_yaml::Result<()> {
             previous: Some(Value::from(120u64)),
             current: Some(Value::from(121u64)),
         }
+    );
+    fs::write(&path, [255, 254])?;
+    assert!(matches!(
+        events.recv_timeout(wait).unwrap(),
+        Change::Invalidated(_)
+    ));
+    let mut recovery = reader.edit()?;
+    assert_eq!(recovery.bytes(), Some(&[255, 254][..]));
+    recovery.write("count: 121\n")?;
+    drop(recovery);
+    assert_eq!(
+        events.recv_timeout(wait).unwrap(),
+        Change::Snapshot(Some(Value::from(121u64)))
     );
     println!("Archive consumer verified 120 cross-process writes and an external save.");
     Ok(())

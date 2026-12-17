@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.ComponentModel;
-using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -22,11 +21,10 @@ internal static class WindowsFiles
     private const int FileIdInfo = 18;
     private const int FileRenameInfoEx = 22;
 
-    internal readonly record struct Identity(ulong Volume, Guid Id)
-    {
-        internal string Key => Volume.ToString("x16", CultureInfo.InvariantCulture)
-            + Convert.ToHexString(Id.ToByteArray()).ToLowerInvariant();
-    }
+    internal readonly record struct Identity(ulong Volume, Guid Id);
+
+    internal static SafeFileHandle OpenLock(string path) =>
+        OpenRegular(path, GenericRead | GenericWrite, (uint)FileShare.ReadWrite, 4)!;
 
     internal static SafeFileHandle OpenDirectory(string path)
     {

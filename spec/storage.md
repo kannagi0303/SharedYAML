@@ -1,39 +1,26 @@
-# Rust storage contract
+# SharedYAML local storage protocol
 
-## Documents and values
+## Scope
 
-- `open` resolves an existing parent directory. The first successful write creates a missing file. A document is a regular file. File links and reparse points are rejected. The supported scope is a stable local NTFS directory on Windows with participating processes using the same account and logon session. Hard-link aliases, case-sensitive directories, SMB, and moving the watched parent directory are outside this scope.
-- Keys in `&[&str]` are literal mapping keys. An empty path addresses the root. Read a sequence as a whole value. Transaction writes create missing mapping ancestors and reject existing non-mapping ancestors.
-- `get` returns `None` for a missing node or document. A present YAML null can be read as `Some(Value::Null)` or deserialized into an appropriate nullable type. `set(&[], value)` replaces the root. Removing a mapping entry returns whether it existed.
-- Commits serialize standard UTF-8 YAML using `yaml_serde`. Formatting, comments, and anchor spelling may change on a semantic write. A no-op transaction keeps the prior bytes. Invalid YAML is returned as an error. Its contents stay available for manual correction.
+Use an existing, stable local directory controlled by one account. Use ordinary files and a single spelling for each path. Exclude links, reparse points, aliases, moving directories, network filesystems and cloud synchronization. Windows NTFS has native test coverage. Linux and macOS need native verification. Older 0.3.x clients use [a different lock](windows-protocol.md). Stop **all** old writers before upgrading or reverting a shared directory.
 
-## Transactions and external writers
+## Coordination
 
-- Writers in the same directory share a Windows mutex based on the directory's file identity. Different directories can proceed concurrently. `try_transaction` returns `Ok(None)` if the directory mutex is busy. Nested transactions on the same thread return an error.
-- A transaction reads the latest snapshot under the mutex, runs the callback, and commits changed data when it succeeds. Returning an error discards the working copy. Callback side effects are the caller's responsibility.
-- Snapshot reads temporarily deny in-place write sharing. A holding editor's compatible read handle can coexist with an atomic commit. If an editor has an active write handle, a transaction can return a sharing error before reading a partial save. Editors may briefly receive a sharing error while a protected read or final commit is in progress.
-- A commit syncs its sibling stage, rechecks the target bytes, and verifies that the pathname still resolves to the same file as the final read. The final read handle denies in-place writes through replacement. First creation uses no-clobber rename. A detected intervening change returns `Error::Conflict`. A sharing or other filesystem failure returns its underlying error.
-- Rename-based editors can still replace a pathname between the last check and the library's rename. An editor can also save previously loaded text after a SharedYAML transaction. Cross-process transaction isolation applies to participating writers. External operations converge to the latest readable YAML and may overwrite another writer's changes.
-- A failed replacement preserves the prior snapshot. The next transaction in the directory reclaims an abandoned regular stage under the writer mutex. Names beginning with `.shared-yaml-` and ending in `.pending` are reserved. Replacement visibility was checked on Windows x64 build 26200 and local NTFS. Power-loss durability, the minimum supported Windows release, and termination inside the OS rename call were not verified.
+Every participating writer opens the same empty `.shared-yaml.lock` in the parent directory without truncation. Leave it in place, even after shutdown. Removing or replacing it can split the lock across different file objects. Reads need no lock. Writers in separate directories may proceed independently.
 
-## Text transactions
+Rust uses standard File locks. C# uses LockFileEx at offset zero on Windows and flock on Unix. Only lock contention means busy. Other errors fail admission. Timed acquisition retries while contended and checks cancellation between attempts. The timeout applies to admission. It cannot interrupt an OS call or an active transaction. Editors are thread-bound. Nested transactions on the same thread are rejected.
 
-- `read_text` reads the current UTF-8 snapshot without parsing it. `lock_text`, `try_lock_text`, and `lock_text_until` use the same directory writer mutex as Value transactions. The deadline and cancellation event bound mutex admission. Snapshot I/O follows successful admission.
-- `TextTransaction::bytes` can inspect an invalid UTF-8 or YAML snapshot. `text` requires UTF-8. `replace` validates new YAML and commits its exact text, including comments and line endings. Only an explicit replacement can replace an invalid snapshot. Snapshot I/O errors prevent admission and are never treated as corrupt content.
-- A byte-identical replacement does no write. Other replacements check the captured byte baseline and use the same synced sibling stage and atomic publication as Value transactions. After a successful replacement, its bytes become the baseline for any further replacement on that guard.
+## Data and publication
 
-## Subscriptions and recovery
+- UTF-8 YAML contains only application data. Paths are sequences of literal mapping keys. An empty path selects the root. Missing and YAML null are different. Use an appropriate nullable type or YAML value type.
+- `set` and `rm` run one transaction each. A `tx` reads the latest snapshot after locking. Changes are published together only after the callback succeeds. A semantic no-op preserves all bytes. Serializing a changed value can rewrite formatting and comments.
+- `read` returns unparsed UTF-8. `edit` retains bytes even for damaged files. Each `write` validates and immediately publishes exact text if changed. Further reads on that editor see the new baseline. Releasing an editor only releases its lock.
+- Stage in the same directory, flush file data, compare baseline bytes and atomically publish. First creation must fail if the name was taken. Windows verifies file identities and denies concurrent in-place writes while reading. Unix uses exclusive temporary files and local rename or no-clobber publication. New Unix snapshots use owner-only access. Existing permissions and external metadata may change.
+- Names matching `.shared-yaml-*.pending` are reserved. Windows recovers the fixed v4 stage under lock. Unix uses unique stages. A crash can leave an orphan there. Clean those only with writers stopped.
+- External editors do not participate. A concurrent external rename or write may race the last check. Use trusted directories. Atomic visibility does not guarantee power-loss durability.
 
-- Windows signals directory changes for creates, deletes, renames, size, last-write time, or attributes. The worker subscribes before the initial read and rearms when signalled before sampling the file. Different files can wake the same directory's subscriptions. Callbacks compare the selected YAML value, so coalesced or duplicate hints, comments, and formatting-only saves cause no data callbacks if the data stays the same.
-- The worker checks two snapshots 40 ms apart after a 40 ms settling delay. A brief missing file can coalesce with recreation. A sustained deletion produces a missing value. A writer that closes and reopens its file for separate fragments can leave an intermediate valid state long enough to be observed. A stable pair is a best-effort safeguard for editors.
-- `Snapshot` reports the first valid observation, or recovery of the same selected value. `Changed` compares against the last valid observation. A sustained read or parse issue emits `Invalidated` once until recovery, and retains the last valid observation.
-- Changing bytes and sharing-related I/O errors are retried with cancellable backoff of 80, 240, 800, and then at most once per 2,000 ms between native hints. The worker holds neither the writer mutex nor the file handle while waiting to retry. Initial failures can recover without resubscribing. Invalid YAML waits for another filesystem hint. `Stopped` reports that the worker could not start or maintain the native notification. Idle subscriptions wait for a Windows event.
-- Each subscription owns a worker and two Windows handles. Dropping it requests shutdown, and a callback already in flight may finish. Keep callbacks short. Intermediate commits can coalesce, so use the file as the source of truth. See the [notification study](windows-notification-study.md) for measurements and tested scenarios.
+## Subscriptions
 
-## Integration with yt-dlp-gui-v2
+Rust uses notify and C# uses FileSystemWatcher. Register the parent directory before reading. Treat directory activity and overflow as prompts to sample again. Stable reads compare two snapshots 40 ms apart after settling. Multiple saves may coalesce. Value watches ignore formatting-only changes. C# can also observe the exact valid text.
 
-v2 can keep its sparse settings codec, generated comments, unknown fields, and GUI/Host merge by using text transactions. The application supplies the encoded YAML and retains ownership of its schema and merge rules.
-
-v2's tool publication requires its authorization scope through the final filesystem operation. Its background maintenance waits on a document commit, resource release, process exit, cancellation, and deadline together. Any future integration needs equivalent event-driven behavior.
-
-v2's Cookie exports, host manifests, and music cache use raw atomic replacement and application-owned startup cleanup. Those workflows have their own storage lifecycle.
+Snapshot reports initial state or recovery with the same value. Changed compares with the last valid observation. Invalidated reports a sustained failure. Stopped reports a terminal watcher failure. Dropping or disposing a subscription requests shutdown. A callback may still be in flight.

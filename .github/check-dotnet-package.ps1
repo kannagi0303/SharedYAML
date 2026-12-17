@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)]
-    [string] $OutputDirectory
+    [string] $OutputDirectory,
+    [switch] $Offline
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,9 +11,17 @@ $probeFiles = Join-Path $root 'dotnet/verification'
 $version = ([xml](Get-Content -LiteralPath $project -Raw)).Project.PropertyGroup.Version
 $filename = "SharedYAML.$version.nupkg"
 $package = Join-Path $OutputDirectory $filename
-$framework = 'net8.0-windows7.0'
+$framework = 'net8.0'
 
-dotnet restore $project --locked-mode
+$restore = @()
+$cargoNetwork = @()
+if ($Offline) {
+    $localFeed = Join-Path $HOME '.nuget/packages'
+    $restore = @('--source', $localFeed, '-p:NuGetAudit=false')
+    $cargoNetwork = @('--offline')
+}
+
+dotnet restore $project --locked-mode @restore
 if ($LASTEXITCODE -ne 0) { throw 'NuGet dependency restore failed.' }
 dotnet pack $project -c Release --no-restore -o $OutputDirectory -p:ContinuousIntegrationBuild=true
 if ($LASTEXITCODE -ne 0) { throw 'Creating the NuGet archive failed.' }
@@ -53,18 +62,20 @@ try {
 $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
 $fixture = Join-Path $tempRoot ("shared-yaml-nuget-" + [guid]::NewGuid().ToString('n').Substring(0, 8))
 New-Item -ItemType Directory -Path $fixture | Out-Null
-Copy-Item -LiteralPath (Join-Path $probeFiles 'dotnet'), (Join-Path $probeFiles 'rust') -Destination $fixture -Recurse
+$consumerDir = New-Item -ItemType Directory -Path (Join-Path $fixture 'dotnet')
+Copy-Item -LiteralPath (Join-Path $probeFiles 'dotnet/Probe.csproj'), (Join-Path $probeFiles 'dotnet/Program.cs') -Destination $consumerDir.FullName
 $data = Join-Path $fixture 'data'
 New-Item -ItemType Directory -Path $data | Out-Null
 
 $source = [Security.SecurityElement]::Escape((Resolve-Path -LiteralPath $OutputDirectory).ProviderPath)
+$feed = if ($Offline) { [Security.SecurityElement]::Escape($localFeed) } else { 'https://api.nuget.org/v3/index.json' }
 $config = Join-Path $fixture 'NuGet.Config'
 @"
 <configuration>
   <packageSources>
     <clear />
     <add key="verified-package" value="$source" />
-    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+    <add key="nuget.org" value="$feed" />
   </packageSources>
   <packageSourceMapping>
     <packageSource key="verified-package"><package pattern="SharedYAML" /></packageSource>
@@ -74,14 +85,16 @@ $config = Join-Path $fixture 'NuGet.Config'
 "@ | Set-Content -LiteralPath $config -Encoding utf8NoBOM
 
 $consumer = Join-Path $fixture 'dotnet/Probe.csproj'
-dotnet restore $consumer --configfile $config --packages (Join-Path $fixture 'packages') "-p:SharedYamlVersion=$version"
+$restore = @('--configfile', $config)
+if ($Offline) { $restore += '-p:NuGetAudit=false' }
+dotnet restore $consumer @restore --packages (Join-Path $fixture 'packages') "-p:SharedYamlVersion=$version"
 if ($LASTEXITCODE -ne 0) { throw 'Installing the verified local package failed.' }
 dotnet build $consumer -c Release --no-restore "-p:SharedYamlVersion=$version"
 if ($LASTEXITCODE -ne 0) { throw 'The external .NET consumer did not build.' }
-cargo build --locked --manifest-path (Join-Path $fixture 'rust/Cargo.toml')
-if ($LASTEXITCODE -ne 0) { throw 'The published Rust consumer did not build.' }
+cargo build --locked @cargoNetwork --manifest-path (Join-Path $probeFiles 'rust/Cargo.toml') --target-dir (Join-Path $fixture 'rust/target')
+if ($LASTEXITCODE -ne 0) { throw 'The local Rust consumer did not build.' }
 
-& (Join-Path $fixture 'dotnet/bin/Release/net8.0-windows/Probe.exe') verify $data (Join-Path $fixture 'rust/target/debug/shared-yaml-nuget-rust-probe.exe')
+& (Join-Path $fixture 'dotnet/bin/Release/net8.0/Probe.exe') verify $data (Join-Path $fixture 'rust/target/debug/shared-yaml-nuget-rust-probe.exe')
 if ($LASTEXITCODE -ne 0) { throw 'The external NuGet and Rust interoperability test failed.' }
 $checksum = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
 "Verified NuGet package $filename [$checksum]"

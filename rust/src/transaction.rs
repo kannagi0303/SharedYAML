@@ -37,7 +37,7 @@ impl Transaction {
 
     /// Remove a mapping entry if present. The root is replaced with
     /// `set(&[], value)`; transactions do not unlink the document.
-    pub fn remove(&mut self, path: &[&str]) -> Result<bool> {
+    pub fn rm(&mut self, path: &[&str]) -> Result<bool> {
         let (key, parents) = path.split_last().ok_or(Error::RemoveRoot)?;
         let mut node = self.root.as_mut();
         for parent in parents {

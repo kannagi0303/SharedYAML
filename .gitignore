@@ -3,3 +3,7 @@
 
 /dotnet/bin/
 /dotnet/obj/
+
+/dotnet/verification/dotnet/bin/
+/dotnet/verification/dotnet/obj/
+/dotnet/verification/rust/target/

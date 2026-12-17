@@ -1,27 +1,23 @@
 #![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", env!("CARGO_PKG_README")))]
 
-#[cfg(not(windows))]
-compile_error!("SharedYAML currently supports Windows only.");
-
-#[cfg(windows)]
 mod document;
-#[cfg(windows)]
 mod transaction;
-#[cfg(windows)]
+#[cfg(unix)]
+mod unix;
 mod watch;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-mod windows_notify;
+mod windows_cancel;
+mod writer;
 
-#[cfg(windows)]
 pub use document::{Reader, TextTransaction, open};
-#[cfg(windows)]
 pub use transaction::Transaction;
-#[cfg(windows)]
+#[cfg(unix)]
+pub use unix::Cancellation;
 pub use watch::{Change, Subscription};
 #[cfg(windows)]
-pub use windows_notify::StopEvent as Cancellation;
+pub use windows_cancel::StopEvent as Cancellation;
 pub use yaml_serde::Value;
 
 /// Errors from document operations. A failed transaction publishes no

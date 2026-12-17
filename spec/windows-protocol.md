@@ -1,5 +1,7 @@
 # Windows coordination protocol v3
 
+> Historical reference for 0.3.x. See [storage](storage.md) for the current protocol. Never mix writers from these versions.
+
 Rust and C# use the same writer mutex, file identity, stage name, and replacement rules.
 
 - Open the resolved parent directory and read `FILE_ID_INFO` via `GetFileInformationByHandleEx`. The coordination key is the volume serial as 16 lowercase hexadecimal digits followed by the 16 file identifier bytes in returned order, each formatted as two lowercase hexadecimal digits.

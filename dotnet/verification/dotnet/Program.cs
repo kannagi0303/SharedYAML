@@ -6,17 +6,23 @@ using YamlDotNet.RepresentationModel;
 
 if (args[0] == "hold-lock")
 {
-    using var abandoned = YamlFile.Open(Path.Combine(args[1], "settings.yaml")).LockText();
-    File.WriteAllText(Path.Combine(args[1], ".shared-yaml-v3.pending"), "abandoned stage");
+    using var abandoned = YamlFile.open(Path.Combine(args[1], "settings.yaml")).edit();
+    File.WriteAllText(Path.Combine(args[1], ".shared-yaml-v4.pending"), "abandoned stage");
     File.WriteAllText(Path.Combine(args[1], "holder-ready"), "ready");
     Thread.Sleep(Timeout.Infinite);
     return;
 }
 if (args[0] == "increment")
 {
-    var doc = YamlFile.Open(Path.Combine(args[1], "settings.yaml"));
     for (int i = 0; i < 30; i++)
-        doc.UpdateText(text => $"count: {int.Parse(text!.Split(':')[1], CultureInfo.InvariantCulture) + 1}\n");
+    {
+        // Reopen during competing replacements to exercise pathname stability.
+        var doc = YamlFile.open(Path.Combine(args[1], "settings.yaml"));
+        using var editor = doc.edit() ?? throw new Exception("Blocking admission returned null");
+        string snapshot = editor.read() ?? throw new Exception($"Lost writer snapshot at iteration {i}.");
+        int count = int.Parse(snapshot.Split(':')[1], CultureInfo.InvariantCulture);
+        editor.write($"count: {count + 1}\n");
+    }
     return;
 }
 
@@ -27,10 +33,31 @@ static void Require(bool condition, string reason)
 
 var root = args[1];
 var path = Path.Combine(root, "settings.yaml");
-var file = YamlFile.Open(path);
-Require(file.ReadText() is null, "Expected a missing file.");
+var file = YamlFile.open(path);
+Require(file.read() is null, "Expected a missing file.");
+using (var guard = file.edit())
+using (var busy = Process.Start(new ProcessStartInfo(args[2])
+    { UseShellExecute = false, ArgumentList = { "busy", root } })!)
+{
+    Require(busy.WaitForExit(10000) && busy.ExitCode == 0, "Rust missed the C# lock.");
+}
+using (var rustHolder = Process.Start(new ProcessStartInfo(args[2])
+    { UseShellExecute = false, ArgumentList = { "hold", root } })!)
+{
+    try
+    {
+        Require(SpinWait.SpinUntil(() => File.Exists(Path.Combine(root, "rust-ready")), 10000), "Rust lock timeout.");
+        Require(file.try_edit() is null, "C# missed the Rust lock.");
+        Require(!file.try_tx<int>(_ => throw new Exception("Busy callback ran"), out _), "Busy transaction entered.");
+    }
+    finally
+    {
+        if (!rustHolder.HasExited) rustHolder.Kill();
+        Require(rustHolder.WaitForExit(10000), "Rust holder did not exit.");
+    }
+}
 using var events = new BlockingCollection<YamlTextChange>();
-using var watch = file.WatchText(events.Add);
+using var watch = file.watch(events.Add);
 static YamlTextChange Next(BlockingCollection<YamlTextChange> events, Func<YamlTextChange, bool> matches)
 {
     var timeout = Stopwatch.StartNew();
@@ -45,45 +72,45 @@ static YamlTextChange Next(BlockingCollection<YamlTextChange> events, Func<YamlT
 
 Next(events, change => change.Kind == YamlTextChangeKind.Snapshot && change.Text is null);
 const string exact = "# keep this comment\r\ncount: 0\r\n";
-file.WriteText(exact);
+file.write(exact);
 Require(File.ReadAllText(path) == exact, "The first commit lost raw text.");
 Next(events, change => change.Text == exact);
 using (var opened = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
 {
-    file.WriteText("count: 0\n");
+    file.write("count: 0\n");
     using var old = new StreamReader(opened);
     Require(old.ReadToEnd() == exact, "A concurrent reader lost its prior snapshot.");
 }
 
-file.UpdateText(text =>
+using (var editor = file.edit())
 {
+    var text = editor.read();
     Require(text == "count: 0\n", "Expected current baseline.");
-    Require(Task.Run(() => !file.TryUpdateText(_ => throw new Exception("Should not enter"))).Result, "Busy mutex was not detected.");
+    Require(Task.Run(() => file.try_edit() is null).Result, "Busy lock was not detected.");
     using var stop = new CancellationTokenSource(90);
     Require(Task.Run(() =>
     {
-        try { file.WriteText("count: 9\n", stop.Token); return false; }
+        try { file.write("count: 9\n", stop.Token); return false; }
         catch (OperationCanceledException) { return true; }
     }).Result, "Waiting writer did not cancel.");
-    return null;
-});
+}
 
 try
 {
-    file.UpdateText(_ =>
+    using (var editor = file.edit())
     {
         string replacement = Path.Combine(root, "external.tmp");
         File.WriteAllText(replacement, "count: 1\n");
         File.Move(replacement, path, true);
-        return "count: 2\n";
-    });
+        editor.write("count: 2\n");
+    }
     throw new Exception("Expected a conflict.");
 }
 catch (YamlConflictException) { }
-Require(file.ReadText() == "count: 1\n", "Conflict overwrote external data.");
+Require(file.read() == "count: 1\n", "Conflict overwrote external data.");
 
-file.WriteText("count: 0\n");
-File.WriteAllText(Path.Combine(root, ".shared-yaml-v3.pending"), "abandoned");
+file.write("count: 0\n");
+File.WriteAllText(Path.Combine(root, ".shared-yaml-v4.pending"), "abandoned");
 var writers = new List<Process>();
 try
 {
@@ -92,14 +119,21 @@ try
         var rust = new ProcessStartInfo(args[2]) { UseShellExecute = false, CreateNoWindow = true };
         rust.ArgumentList.Add("increment");
         rust.ArgumentList.Add(root);
+        rust.RedirectStandardError = true;
         writers.Add(Process.Start(rust)!);
         var dotnet = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
         dotnet.ArgumentList.Add("increment");
         dotnet.ArgumentList.Add(root);
+        dotnet.RedirectStandardError = true;
         writers.Add(Process.Start(dotnet)!);
     }
     foreach (var writer in writers)
-        Require(writer.WaitForExit(20000) && writer.ExitCode == 0, "A writer failed.");
+    {
+        string name = Path.GetFileName(writer.StartInfo.FileName);
+        Require(writer.WaitForExit(20000), $"{name} timed out after 20 seconds.");
+        if (writer.ExitCode != 0)
+            throw new Exception($"{name} exited with code {writer.ExitCode}. {writer.StandardError.ReadToEnd()}");
+    }
 }
 finally
 {
@@ -109,7 +143,7 @@ finally
         writer.Dispose();
     }
 }
-var node = (YamlMappingNode)file.ReadDocument()!.RootNode;
+var node = file.get<YamlMappingNode>([]).Value!;
 Require(((YamlScalarNode)node.Children[new YamlScalarNode("count")]).Value == "120", "Cross-language writer lost an update.");
 Next(events, change => change.Text == "count: 120\n");
 File.WriteAllText(path, "count: [");
@@ -119,56 +153,56 @@ var editorStage = Path.Combine(root, "editor.tmp");
 File.WriteAllText(editorStage, "# external\ncount: 121\n");
 File.Move(editorStage, path, true);
 Next(events, change => change.Text == "# external\ncount: 121\n");
-file.WriteText("count: 122\n");
+file.write("count: 122\n");
 Next(events, change => change.Text == "count: 122\n");
 File.Delete(path);
 Next(events, change => change.Kind == YamlTextChangeKind.Changed && change.Text is null);
 watch.Dispose();
 Console.WriteLine("Package: exact text, concurrent reader, cancellation, conflict, 120 mixed writes, and editor watch/recovery passed.");
 var typedPath = Path.Combine(root, "typed.yaml");
-var typed = YamlFile.Open(typedPath);
-Require(!typed.Get<int>(["counter"]).Found, "Expected a missing scalar.");
-typed.WriteText("# old format\r\n1: numeric-key\r\n'1': string-key\r\ncounter: 0x2A\r\nempty: ~\r\nflag: TRUE\r\nsource: &source {n: 7}\r\nalias: *source\r\n");
-Require(typed.Get<int>(["counter"]).Value == 42, "Integer did not resolve.");
-Require(typed.Get<string>(["1"]).Value == "string-key", "Literal key collided with a numeric key.");
-Require(typed.Get<string?>(["empty"]) is { Found: true, Value: null }, "YAML null was confused with missing.");
-Require(typed.Get<bool>(["flag"]).Value, "Boolean did not resolve.");
-string typedBefore = typed.ReadText()!;
-typed.Set(["counter"], 42);
-Require(typed.ReadText() == typedBefore, "Semantic no-op did not preserve original bytes.");
+var typed = YamlFile.open(typedPath);
+Require(!typed.get<int>(["counter"]).Found, "Expected a missing scalar.");
+typed.write("# old format\r\n1: numeric-key\r\n'1': string-key\r\ncounter: 0x2A\r\nempty: ~\r\nflag: TRUE\r\nsource: &source {n: 7}\r\nalias: *source\r\n");
+Require(typed.get<int>(["counter"]).Value == 42, "Integer did not resolve.");
+Require(typed.get<string>(["1"]).Value == "string-key", "Literal key collided with a numeric key.");
+Require(typed.get<string?>(["empty"]) is { Found: true, Value: null }, "YAML null was confused with missing.");
+Require(typed.get<bool>(["flag"]).Value, "Boolean did not resolve.");
+string typedBefore = typed.read()!;
+typed.set(["counter"], 42);
+Require(typed.read() == typedBefore, "Semantic no-op did not preserve original bytes.");
 try
 {
-    typed.Transaction<int>(tx =>
+    typed.tx<int>(tx =>
     {
-        tx.Set(["counter"], 999);
+        tx.set(["counter"], 999);
         throw new ApplicationException("rollback");
     });
     throw new Exception("Missing rollback.");
 }
 catch (ApplicationException e) when (e.Message == "rollback") { }
-Require(typed.ReadText() == typedBefore, "Rollback changed the original bytes.");
-var typedResult = typed.Transaction(tx =>
+Require(typed.read() == typedBefore, "Rollback changed the original bytes.");
+var typedResult = typed.tx(tx =>
 {
-    tx.Set(["counter"], 41);
-    tx.Set(["source", "n"], 8);
-    tx.Set(["nested", "value"], "1");
-    tx.Set<string?>(["present-null"], null);
-    tx.Set(["decimals"], new double[] { 1.5, 2.5 });
-    return tx.Get<int>(["counter"]).Value;
+    tx.set(["counter"], 41);
+    tx.set(["source", "n"], 8);
+    tx.set(["nested", "value"], "1");
+    tx.set<string?>(["present-null"], null);
+    tx.set(["decimals"], new double[] { 1.5, 2.5 });
+    return tx.get<int>(["counter"]).Value;
 });
 Require(typedResult == 41, "Transaction result was not carried through.");
-Require(typed.Get<int>(["alias", "n"]).Value == 7, "Writing a mapping also mutated its alias.");
-Require(typed.Get<string>(["nested", "value"]).Value == "1", "Numeric-looking string did not round trip.");
-Require(typed.Get<double[]>(["decimals"]).Value!.SequenceEqual([1.5, 2.5]), "Sequence did not round trip.");
-Require(typed.Get<string?>(["present-null"]) is { Found: true, Value: null }, "Set null did not persist.");
-Require(!typed.Remove(["nested", "missing"]), "Unexpected removal.");
-typed.Set(["remove-me"], true);
-Require(typed.Remove(["remove-me"]) && !typed.Get<bool>(["remove-me"]).Found, "Remove did not delete the entry.");
+Require(typed.get<int>(["alias", "n"]).Value == 7, "Writing a mapping also mutated its alias.");
+Require(typed.get<string>(["nested", "value"]).Value == "1", "Numeric-looking string did not round trip.");
+Require(typed.get<double[]>(["decimals"]).Value!.SequenceEqual([1.5, 2.5]), "Sequence did not round trip.");
+Require(typed.get<string?>(["present-null"]) is { Found: true, Value: null }, "Set null did not persist.");
+Require(!typed.rm(["nested", "missing"]), "Unexpected removal.");
+typed.set(["remove-me"], true);
+Require(typed.rm(["remove-me"]) && !typed.get<bool>(["remove-me"]).Found, "Remove did not delete the entry.");
 
-typed.Set(["big"], ulong.MaxValue);
-typed.Set(["small"], long.MinValue);
-Require(typed.Get<ulong>(["big"]).Value == ulong.MaxValue, "UInt64 did not round trip.");
-Require(typed.Get<long>(["small"]).Value == long.MinValue, "Int64 did not round trip.");
+typed.set(["big"], ulong.MaxValue);
+typed.set(["small"], long.MinValue);
+Require(typed.get<ulong>(["big"]).Value == ulong.MaxValue, "UInt64 did not round trip.");
+Require(typed.get<long>(["small"]).Value == long.MinValue, "Int64 did not round trip.");
 using (var typedCheck = Process.Start(new ProcessStartInfo(args[2])
 {
     UseShellExecute = false,
@@ -179,14 +213,14 @@ using (var typedCheck = Process.Start(new ProcessStartInfo(args[2])
 
 try
 {
-    typed.WriteText("counter: 18446744073709551616\n");
+    typed.write("counter: 18446744073709551616\n");
     throw new Exception("Expected unsupported integer to fail.");
 }
 catch (YamlDotNet.Core.YamlException) { }
-Require(typed.Get<int>(["counter"]).Value == 41, "Out-of-range write changed data.");
+Require(typed.get<int>(["counter"]).Value == 41, "Out-of-range write changed data.");
 Console.WriteLine($"Runtime: {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}");
 using var typedEvents = new BlockingCollection<YamlChange>();
-using var typedWatch = typed.Watch(["counter"], typedEvents.Add);
+using var typedWatch = typed.watch(["counter"], typedEvents.Add);
 static YamlChange NextTyped(BlockingCollection<YamlChange> events, Func<YamlChange, bool> matches)
 {
     var timeout = Stopwatch.StartNew();
@@ -200,22 +234,22 @@ static YamlChange NextTyped(BlockingCollection<YamlChange> events, Func<YamlChan
 }
 static string? Scalar(YamlNode? node) => (node as YamlScalarNode)?.Value;
 NextTyped(typedEvents, change => change.Kind == YamlTextChangeKind.Snapshot && Scalar(change.Current) == "41");
-typed.WriteText("# only presentation and an unrelated field\ncounter: 0x29\nextra: true\n");
+typed.write("# only presentation and an unrelated field\ncounter: 0x29\nextra: true\n");
 Require(!typedEvents.TryTake(out _, 450), "Equivalent or unrelated YAML triggered a value notification.");
-typed.WriteText("counter: '41'\n");
+typed.write("counter: '41'\n");
 var changed = NextTyped(typedEvents, change => change.Kind == YamlTextChangeKind.Changed && Scalar(change.Current) == "41");
 Require(changed.Previous!.Tag != changed.Current!.Tag, "String and number were confused.");
-typed.WriteText("counter: ~\n");
+typed.write("counter: ~\n");
 NextTyped(typedEvents, change => change.Kind == YamlTextChangeKind.Changed && change.Current is not null);
-typed.Remove(["counter"]);
+typed.rm(["counter"]);
 NextTyped(typedEvents, change => change.Kind == YamlTextChangeKind.Changed && change.Current is null);
 File.WriteAllBytes(typedPath, [255, 254]);
 NextTyped(typedEvents, change => change.Kind == YamlTextChangeKind.Invalidated);
-using (var writer = typed.LockText())
+using (var writer = typed.edit())
 {
-    Require(writer.ReadBytes()!.SequenceEqual(new byte[] {255, 254}), "Lost invalid baseline.");
-    Require(Task.Run(() => typed.LockText(TimeSpan.FromMilliseconds(60)) is null).Result, "Timed writer acquired a busy lock.");
-    writer.Replace("# restored\ncounter: 52\n");
+    Require(writer.bytes()!.SequenceEqual(new byte[] {255, 254}), "Lost invalid baseline.");
+    Require(Task.Run(() => typed.edit_for(TimeSpan.FromMilliseconds(60)) is null).Result, "Timed writer acquired a busy lock.");
+    writer.write("# restored\ncounter: 52\n");
 }
 NextTyped(typedEvents, change => change.Kind == YamlTextChangeKind.Changed && Scalar(change.Current) == "52");
 
@@ -237,15 +271,15 @@ try
 {
     Require(SpinWait.SpinUntil(() => File.Exists(Path.Combine(root, "holder-ready")), TimeSpan.FromSeconds(10)),
         "Could not start abandoned writer fixture.");
-    Require(file.TryLockText() is null, "Cross-process writer was not held.");
+    Require(file.try_edit() is null, "Cross-process writer was not held.");
     holder.Kill();
     Require(holder.WaitForExit(10000), "Abandoned writer did not exit.");
-    using (var recovered = file.LockText(TimeSpan.FromSeconds(5)))
+    using (var recovered = file.edit_for(TimeSpan.FromSeconds(5)))
     {
         Require(recovered is not null, "Writer lock could not recover after process exit.");
-        recovered!.Replace("count: 920\n");
+        recovered!.write("count: 920\n");
     }
-    Require(file.Get<int>(["count"]).Value == 920, "Could not publish after recovery.");
+    Require(file.get<int>(["count"]).Value == 920, "Could not publish after recovery.");
 }
 finally
 {

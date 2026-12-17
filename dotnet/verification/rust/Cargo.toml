@@ -4,4 +4,4 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-shared-yaml = "=0.3.2"
+shared-yaml = { path = "../../../rust" }

@@ -1,0 +1,36 @@
+name: Local filesystem interoperability
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  interop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: 8.0.x
+      - name: Verify the Rust consumer
+        run: cargo test --locked --manifest-path rust/Cargo.toml
+      - name: Build both native probes
+        run: cargo build --locked --manifest-path dotnet/verification/rust/Cargo.toml --target-dir target/interop
+      - name: Verify cross-process writers and subscriptions
+        shell: pwsh
+        run: |
+          $fixture = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))
+          $probe = "target/interop/debug/shared-yaml-nuget-rust-probe"
+          if ($IsWindows) { $probe += ".exe" }
+          dotnet run --project dotnet/verification/dotnet/Probe.csproj -- verify $fixture.FullName (Resolve-Path $probe).Path

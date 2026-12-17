@@ -15,7 +15,7 @@ public enum YamlTextChangeKind
     Changed,
     /// <summary>The file could not be read or parsed. The subscription continues.</summary>
     Invalidated,
-    /// <summary>The Windows notification could not continue.</summary>
+    /// <summary>The directory notification could not continue.</summary>
     Stopped
 }
 
@@ -37,7 +37,7 @@ public sealed partial class YamlFile
 {
     /// <summary>Observe exact valid text, including formatting and comments.</summary>
     /// <remarks>Dispose the subscription when finished. Callbacks run serially on a background task.</remarks>
-    public IDisposable WatchText(Action<YamlTextChange> callback)
+    public IDisposable watch(Action<YamlTextChange> callback)
     {
         ArgumentNullException.ThrowIfNull(callback);
         return new Subscription<string>(this, (text, _) => (text, text),
@@ -46,7 +46,7 @@ public sealed partial class YamlFile
 
     /// <summary>Observe the selected mapping value. An empty path observes the entire document.</summary>
     /// <remarks>Dispose the subscription when finished. Formatting-only edits do not report a value change.</remarks>
-    public IDisposable Watch(IReadOnlyList<string> path, Action<YamlChange> callback)
+    public IDisposable watch(IReadOnlyList<string> path, Action<YamlChange> callback)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(callback);
@@ -117,12 +117,12 @@ public sealed partial class YamlFile
             {
                 while (!token.IsCancellationRequested)
                 {
+                    hints.Reader.TryRead(out _);
                     if (Volatile.Read(ref failure) is { } watcherFailure)
                     {
                         callback(YamlTextChangeKind.Stopped, null, null, watcherFailure);
                         break;
                     }
-                    hints.Reader.TryRead(out _);
                     await Task.Delay(40, token).ConfigureAwait(false);
                     (T? Value, string? Key) current = default;
                     bool transient = false;
@@ -137,11 +137,11 @@ public sealed partial class YamlFile
                         var text = Decode(second);
                         current = select(text, text is null ? null : Parse(text).RootNode);
                     }
-                    catch (Exception cause) when (cause is IOException or YamlException or DecoderFallbackException)
+                    catch (Exception cause) when (cause is IOException or UnauthorizedAccessException or YamlException or DecoderFallbackException)
                     {
                         error = cause;
                         transient = cause is SnapshotChangedException
-                            || cause.InnerException is Win32Exception { NativeErrorCode: 5 or 32 or 33 or 303 };
+                            || OperatingSystem.IsWindows() && cause.InnerException is Win32Exception { NativeErrorCode: 5 or 32 or 33 or 303 };
                     }
                     token.ThrowIfCancellationRequested();
                     if (error is not null)

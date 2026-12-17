@@ -1,25 +1,28 @@
 use std::{
     cell::Cell,
     fs::{self, File},
-    io::{self, ErrorKind, Read, Write},
-    os::windows::fs::MetadataExt,
+    io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+use crate::unix::open_snapshot;
+#[cfg(windows)]
+use crate::windows::{
+    create_stage, discard_stage, file_identity, open_snapshot, replace_snapshot, stage_for_rename,
+};
 use crate::{
-    Cancellation, Error, Result, Transaction, Value,
-    transaction::deserialize_at,
-    windows::{
-        MutexGuard, create_stage, directory_key, discard_stage, file_identity, open_snapshot,
-        replace_snapshot, stage_for_rename,
-    },
+    Cancellation, Error, Result, Transaction, Value, transaction::deserialize_at, writer::Writer,
 };
 use serde::{Serialize, de::DeserializeOwned};
+#[cfg(windows)]
+use std::{io::Write, os::windows::fs::MetadataExt};
 
 const STAGE_PREFIX: &str = ".shared-yaml-";
 const STAGE_SUFFIX: &str = ".pending";
-const STAGE_NAME: &str = ".shared-yaml-v3.pending";
+const STAGE_NAME: &str = ".shared-yaml-v4.pending";
+#[cfg(windows)]
 const REPARSE_POINT: u32 = 0x400;
 
 thread_local! {
@@ -47,7 +50,6 @@ impl Drop for TransactionScope {
 #[derive(Clone, Debug)]
 pub struct Reader {
     pub(crate) path: PathBuf,
-    pub(crate) directory_key: String,
 }
 
 /// Open a document in an existing directory. A missing file is created
@@ -64,30 +66,29 @@ pub fn open(path: impl AsRef<Path>) -> Result<Reader> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let parent = parent.canonicalize()?;
-    let directory_key = directory_key(&parent)?;
     let target = parent.join(name);
     verify_plain_file(&target)?;
-    let path = match target.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == ErrorKind::NotFound => target,
+    // Resolve aliases only to reject reserved names. A concurrent replacement can
+    // move the old handle into NTFS $Deleted while we resolve it.
+    #[cfg(windows)]
+    match target.canonicalize() {
+        Ok(resolved) => {
+            let resolved_name = resolved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(Error::InvalidPath("Expected a Unicode YAML filename"))?;
+            verify_document_name(resolved_name)?;
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
-    };
-    let resolved_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or(Error::InvalidPath("Expected a Unicode YAML filename"))?;
-    if resolved_name != name {
-        verify_document_name(resolved_name)?;
     }
-    Ok(Reader {
-        path,
-        directory_key,
-    })
+    Ok(Reader { path: target })
 }
 
 fn verify_document_name(name: &str) -> Result<()> {
     let lower = name.to_lowercase();
-    if name.contains(':')
+    if lower == crate::writer::LOCK_NAME
+        || name.contains(':')
         || name.ends_with(['.', ' '])
         || (lower.starts_with(STAGE_PREFIX) && lower.ends_with(STAGE_SUFFIX))
     {
@@ -103,7 +104,7 @@ pub struct TextTransaction {
     reader: Reader,
     stage: PathBuf,
     baseline: Option<Vec<u8>>,
-    _guard: MutexGuard,
+    _guard: Writer,
     _scope: TransactionScope,
 }
 
@@ -114,14 +115,14 @@ impl TextTransaction {
     }
 
     /// Return the latest snapshot as UTF-8, without parsing YAML.
-    pub fn text(&self) -> Result<Option<&str>> {
+    pub fn read(&self) -> Result<Option<&str>> {
         decode_snapshot(self.bytes())
     }
 
     /// Validate and atomically publish this exact UTF-8 YAML text.
     /// A prior invalid file is replaced only after this explicit call.
     /// A failed write leaves the previous snapshot available.
-    pub fn replace(&mut self, yaml: &str) -> Result<()> {
+    pub fn write(&mut self, yaml: &str) -> Result<()> {
         let bytes = yaml.as_bytes();
         parse_snapshot(Some(bytes))?;
         if self.bytes() == Some(bytes) {
@@ -135,37 +136,46 @@ impl TextTransaction {
 
 impl Reader {
     /// Read the current UTF-8 text without parsing YAML.
-    pub fn read_text(&self) -> Result<Option<String>> {
+    pub fn read(&self) -> Result<Option<String>> {
         Ok(decode_snapshot(read_bytes(&self.path)?.as_deref())?.map(str::to_owned))
     }
 
     /// Acquire exclusive writer admission and retain the exact snapshot.
-    pub fn lock_text(&self) -> Result<TextTransaction> {
-        self.begin_text(|key| MutexGuard::acquire(key, false))?
-            .ok_or_else(|| io::Error::other("Directory writer mutex unavailable").into())
+    pub fn edit(&self) -> Result<TextTransaction> {
+        self.begin_text(|key| Writer::acquire(key, false))?
+            .ok_or_else(|| io::Error::other("Directory writer lock unavailable").into())
     }
 
     /// Try to acquire writer admission without waiting.
-    pub fn try_lock_text(&self) -> Result<Option<TextTransaction>> {
-        self.begin_text(|key| MutexGuard::acquire(key, true))
+    pub fn try_edit(&self) -> Result<Option<TextTransaction>> {
+        self.begin_text(|key| Writer::acquire(key, true))
     }
 
-    /// Wait for writer admission until the deadline or cancellation.
-    /// The deadline bounds mutex admission. The snapshot read follows admission.
-    pub fn lock_text_until(
+    /// Wait for writer admission until the timeout or cancellation.
+    /// The deadline bounds lock admission. The snapshot read follows admission.
+    pub fn edit_for(
         &self,
-        deadline: Instant,
+        timeout: Duration,
         cancellation: &Cancellation,
     ) -> Result<Option<TextTransaction>> {
-        self.begin_text(|key| MutexGuard::acquire_until(key, deadline, cancellation))
+        if cancellation.is_stopped() {
+            return Ok(None);
+        }
+        if timeout.is_zero() {
+            return self.try_edit();
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Timeout out of range"))?;
+        self.begin_text(|key| Writer::acquire_until(key, deadline, cancellation))
     }
 
     fn begin_text(
         &self,
-        admit: impl FnOnce(&str) -> io::Result<Option<MutexGuard>>,
+        admit: impl FnOnce(&Path) -> io::Result<Option<Writer>>,
     ) -> Result<Option<TextTransaction>> {
         let scope = TransactionScope::enter()?;
-        let Some(guard) = admit(&self.directory_key)? else {
+        let Some(guard) = admit(&self.path)? else {
             return Ok(None);
         };
         let (stage, baseline) = self.begin_snapshot()?;
@@ -180,6 +190,7 @@ impl Reader {
 
     fn begin_snapshot(&self) -> Result<(PathBuf, Option<Vec<u8>>)> {
         let stage = self.path.with_file_name(STAGE_NAME);
+        #[cfg(windows)]
         remove_stage(&stage)?;
         let bytes = read_bytes(&self.path)?;
         Ok((stage, bytes))
@@ -193,56 +204,58 @@ impl Reader {
 
     /// Commit a single assignment.
     pub fn set<T: Serialize>(&self, path: &[&str], value: T) -> Result<()> {
-        self.transaction(|tx| tx.set(path, value))
+        self.tx(|tx| tx.set(path, value))
     }
 
     /// Commit removal of a mapping entry, returning whether it existed.
-    pub fn remove(&self, path: &[&str]) -> Result<bool> {
-        self.transaction(|tx| tx.remove(path))
+    pub fn rm(&self, path: &[&str]) -> Result<bool> {
+        self.tx(|tx| tx.rm(path))
     }
 
     /// Read and update the latest snapshot with exclusive writer admission.
     /// Returning an error discards the working copy.
-    pub fn transaction<T>(
-        &self,
-        operation: impl FnOnce(&mut Transaction) -> Result<T>,
-    ) -> Result<T> {
-        let _scope = TransactionScope::enter()?;
-        let guard = MutexGuard::acquire(&self.directory_key, false)?
-            .ok_or_else(|| io::Error::other("Directory writer mutex unavailable"))?;
-        self.run_transaction(guard, operation)
+    pub fn tx<T>(&self, operation: impl FnOnce(&mut Transaction) -> Result<T>) -> Result<T> {
+        self.run_transaction(self.edit()?, operation)
     }
 
-    /// Like `transaction`, returning `Ok(None)` if a writer in this directory is active.
-    pub fn try_transaction<T>(
+    /// Return None without calling the operation if a writer is active.
+    pub fn try_tx<T>(
         &self,
         operation: impl FnOnce(&mut Transaction) -> Result<T>,
     ) -> Result<Option<T>> {
-        let _scope = TransactionScope::enter()?;
-        let Some(guard) = MutexGuard::acquire(&self.directory_key, true)? else {
-            return Ok(None);
-        };
-        self.run_transaction(guard, operation).map(Some)
+        self.try_edit()?
+            .map(|guard| self.run_transaction(guard, operation))
+            .transpose()
     }
 
     fn run_transaction<T>(
         &self,
-        _guard: MutexGuard,
+        guard: TextTransaction,
         operation: impl FnOnce(&mut Transaction) -> Result<T>,
     ) -> Result<T> {
-        let (stage, bytes) = self.begin_snapshot()?;
-        let before = parse_snapshot(bytes.as_deref())?;
+        let before = parse_snapshot(guard.bytes())?;
         let mut tx = Transaction {
             root: before.clone(),
         };
         let output = operation(&mut tx)?;
         if let Some(root) = tx.root.filter(|root| before.as_ref() != Some(root)) {
             let yaml = yaml_serde::to_string(&root)?;
-            self.commit(&stage, bytes.as_deref(), yaml.as_bytes())?;
+            self.commit(&guard.stage, guard.bytes(), yaml.as_bytes())?;
         }
         Ok(output)
     }
 
+    /// Validate and publish an entire YAML document under the writer lock.
+    pub fn write(&self, yaml: &str) -> Result<()> {
+        self.edit()?.write(yaml)
+    }
+
+    #[cfg(unix)]
+    fn commit(&self, _: &Path, baseline: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
+        crate::unix::publish(&self.path, baseline, bytes)
+    }
+
+    #[cfg(windows)]
     fn commit(&self, stage: &Path, baseline: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
         let staged_for_rename = prepare_stage(stage, bytes)?;
         let result = (|| -> Result<()> {
@@ -273,6 +286,7 @@ impl Reader {
     }
 }
 
+#[cfg(windows)]
 fn prepare_stage(path: &Path, bytes: &[u8]) -> Result<File> {
     let mut writer = create_stage(path)?;
     let identity = match writer
@@ -365,7 +379,11 @@ fn verify_plain_file(path: &Path) -> Result<()> {
 }
 
 fn verify_plain_metadata(metadata: &fs::Metadata) -> Result<()> {
-    if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+    #[cfg(windows)]
+    let link = metadata.file_attributes() & REPARSE_POINT != 0;
+    #[cfg(unix)]
+    let link = metadata.is_symlink();
+    if !metadata.is_file() || link {
         return Err(Error::InvalidPath(
             "Expected a regular file without a reparse point",
         ));
@@ -373,6 +391,7 @@ fn verify_plain_metadata(metadata: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn remove_stage(path: &Path) -> Result<()> {
     let orphan = match stage_for_rename(path) {
         Ok(file) => file,

@@ -5,84 +5,75 @@ using YamlDotNet.RepresentationModel;
 
 namespace SharedYaml;
 
-/// <summary>A shared YAML document in an existing Windows directory.</summary>
+/// <summary>A shared YAML document in an existing directory.</summary>
 public sealed partial class YamlFile
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
     [ThreadStatic] private static bool inTransaction;
     private readonly string path;
     private readonly string stagePath;
-    private readonly string mutexName;
+    private readonly string lockPath;
 
-    private YamlFile(string path, string directory, WindowsFiles.Identity identity)
+    private YamlFile(string path, string directory)
     {
         this.path = path;
-        stagePath = Path.Combine(directory, ".shared-yaml-v3.pending");
-        mutexName = $@"Global\shared-yaml.v3.{identity.Key}.writer";
+        stagePath = Path.Combine(directory, ".shared-yaml-v4.pending");
+        lockPath = Path.Combine(directory, WriterLock.Name);
     }
 
     /// <summary>Open a file by path. A missing file is created on the first write.</summary>
-    public static YamlFile Open(string path)
+    public static YamlFile open(string path)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("SharedYAML supports Windows only.");
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+            throw new PlatformNotSupportedException("SharedYAML requires Windows, Linux or macOS.");
         VerifyName(Path.GetFileName(path));
         string fullPath = Path.GetFullPath(path);
+        if (!OperatingSystem.IsWindows())
+        {
+            string folder = Path.GetDirectoryName(fullPath)!;
+            if (!Directory.Exists(folder)) throw new DirectoryNotFoundException(folder);
+            using var snapshot = UnixFiles.OpenSnapshot(fullPath);
+            return new YamlFile(fullPath, folder);
+        }
         using var directory = WindowsFiles.OpenDirectory(Path.GetDirectoryName(fullPath)!);
         string parent = WindowsFiles.ResolvedPath(directory);
         string target = Path.Combine(parent, Path.GetFileName(fullPath));
         using var existing = WindowsFiles.OpenSnapshot(target);
+        // Resolve aliases only for reserved-name validation. A replaced handle
+        // can already point into NTFS $Deleted. Keep the requested entry.
         if (existing is not null)
-            target = WindowsFiles.ResolvedPath(existing);
-        VerifyName(Path.GetFileName(target));
-        return new YamlFile(target, parent, WindowsFiles.ReadIdentity(directory));
+            VerifyName(Path.GetFileName(WindowsFiles.ResolvedPath(existing)));
+        return new YamlFile(target, parent);
     }
 
     /// <summary>Read the exact UTF-8 text, or null for a missing file.</summary>
-    public string? ReadText() => Decode(ReadBytes());
+    public string? read() => Decode(ReadBytes());
 
     /// <summary>Parse the current YAML document, or return null for a missing file.</summary>
-    public YamlDocument? ReadDocument()
+    private YamlDocument? ReadDocument()
     {
-        var text = ReadText();
+        var text = read();
         return text is null ? null : Parse(text);
     }
 
     /// <summary>Validate and publish the exact supplied YAML text, including its comments.</summary>
-    public void WriteText(string yaml, CancellationToken cancellationToken = default)
+    public void write(string yaml, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(yaml);
         WithWriter(_ => yaml, false, cancellationToken);
     }
 
-    /// <summary>
-    /// Read and update text under the cross-process writer mutex. Return null to leave the
-    /// file alone. Exceptions discard the update. The callback must run synchronously.
-    /// </summary>
-    public void UpdateText(Func<string?, string?> update, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(update);
-        WithWriter(bytes => update(Decode(bytes)), false, cancellationToken);
-    }
-
-    /// <summary>Update text if the writer mutex is available immediately.</summary>
-    public bool TryUpdateText(Func<string?, string?> update, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(update);
-        return WithWriter(bytes => update(Decode(bytes)), true, cancellationToken);
-    }
-
     /// <summary>Acquire exclusive writer admission and capture the current bytes.</summary>
-    public YamlTextTransaction LockText(CancellationToken cancellationToken = default) =>
+    public YamlTextTransaction edit(CancellationToken cancellationToken = default) =>
         AcquireText(Timeout.Infinite, cancellationToken)!;
 
     /// <summary>Try to acquire exclusive writer admission without waiting.</summary>
-    public YamlTextTransaction? TryLockText(CancellationToken cancellationToken = default) =>
+    public YamlTextTransaction? try_edit(CancellationToken cancellationToken = default) =>
         AcquireText(0, cancellationToken);
 
     /// <summary>Wait for writer admission until the timeout or cancellation.</summary>
-    public YamlTextTransaction? LockText(TimeSpan timeout, CancellationToken cancellationToken = default)
+    public YamlTextTransaction? edit_for(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         if (timeout < TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(timeout));
@@ -91,9 +82,9 @@ public sealed partial class YamlFile
 
     private bool WithWriter(Func<byte[]?, string?> update, bool nonblocking, CancellationToken cancellationToken)
     {
-        using var tx = nonblocking ? TryLockText(cancellationToken) : LockText(cancellationToken);
+        using var tx = nonblocking ? try_edit(cancellationToken) : edit(cancellationToken);
         if (tx is null) return false;
-        if (update(tx.Baseline) is { } result) tx.Replace(result);
+        if (update(tx.Baseline) is { } result) tx.write(result);
         return true;
     }
 
@@ -103,54 +94,31 @@ public sealed partial class YamlFile
             throw new InvalidOperationException("Nested SharedYAML transactions are not supported.");
         cancellationToken.ThrowIfCancellationRequested();
         inTransaction = true;
-        Mutex? mutex = null;
-        bool acquired = false;
+        SafeFileHandle? writer = null;
+        bool transferred = false;
         try
         {
-            mutex = new Mutex(false, mutexName);
-            try
+            writer = WriterLock.Acquire(lockPath, timeout, cancellationToken);
+            if (writer is null) return null;
+            if (OperatingSystem.IsWindows())
             {
-                acquired = !cancellationToken.CanBeCanceled
-                    ? mutex.WaitOne(timeout)
-                    : WaitHandle.WaitAny([cancellationToken.WaitHandle, mutex], timeout) == 1;
+                using var orphan = WindowsFiles.OpenStage(stagePath);
+                if (orphan is not null) WindowsFiles.Discard(orphan);
             }
-            catch (AbandonedMutexException)
-            {
-                acquired = true;
-            }
-            if (!acquired)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                return null;
-            }
-
-            using (var orphan = WindowsFiles.OpenStage(stagePath))
-                if (orphan is not null)
-                    WindowsFiles.Discard(orphan);
-            var transaction = new YamlTextTransaction(this, mutex, ReadBytes());
-            mutex = null;
+            var transaction = new YamlTextTransaction(this, writer, ReadBytes());
+            transferred = true;
             return transaction;
         }
         finally
         {
-            if (mutex is not null && acquired)
-                ReleaseWriter(mutex);
-            else if (!acquired)
-            {
-                mutex?.Dispose();
-                inTransaction = false;
-            }
+            if (!transferred) ReleaseWriter(writer);
         }
     }
 
-    internal static void ReleaseWriter(Mutex mutex)
+    internal static void ReleaseWriter(SafeFileHandle? writer)
     {
-        try { mutex.ReleaseMutex(); }
-        finally
-        {
-            mutex.Dispose();
-            inTransaction = false;
-        }
+        writer?.Dispose();
+        inTransaction = false;
     }
 
     internal byte[] ReplaceText(byte[]? baseline, string yaml)
@@ -164,6 +132,11 @@ public sealed partial class YamlFile
 
     private void Commit(byte[]? baseline, byte[] proposed)
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            UnixFiles.Publish(path, baseline, proposed, ReadBytes);
+            return;
+        }
         WindowsFiles.Identity identity;
         using (var writer = WindowsFiles.CreateStage(stagePath))
         using (var output = new FileStream(writer, FileAccess.Write))
@@ -221,7 +194,7 @@ public sealed partial class YamlFile
 
     private byte[]? ReadBytes()
     {
-        using var snapshot = WindowsFiles.OpenSnapshot(path);
+        using var snapshot = OperatingSystem.IsWindows() ? WindowsFiles.OpenSnapshot(path) : UnixFiles.OpenSnapshot(path);
         return ReadHandle(snapshot);
     }
 
@@ -263,7 +236,7 @@ public sealed partial class YamlFile
 
     private static void VerifyName(string name)
     {
-        if (string.IsNullOrEmpty(name) || name.Contains(':') || name.EndsWith('.') || name.EndsWith(' ')
+        if (name.Equals(WriterLock.Name, StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(name) || name.Contains(':') || name.EndsWith('.') || name.EndsWith(' ')
             || (name.StartsWith(".shared-yaml-", StringComparison.OrdinalIgnoreCase)
                 && name.EndsWith(".pending", StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Invalid or reserved YAML filename.", nameof(name));

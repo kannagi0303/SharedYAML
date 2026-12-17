@@ -5,6 +5,16 @@ fn main() -> shared_yaml::Result<()> {
     let args: Vec<_> = env::args_os().collect();
     let path = Path::new(&args[2]).join("settings.yaml");
     let reader = open(&path)?;
+    if args[1] == "busy" {
+        assert!(reader.try_edit()?.is_none());
+        return Ok(());
+    }
+    if args[1] == "hold" {
+        let _guard = reader.edit()?;
+        std::fs::write(path.with_file_name("rust-ready"), "ready")?;
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        return Ok(());
+    }
     if args[1] == "verify-mapping" {
         let typed = open(Path::new(&args[2]).join("typed.yaml"))?;
         assert_eq!(typed.get::<u64>(&["counter"])?, Some(41));
@@ -24,7 +34,7 @@ fn main() -> shared_yaml::Result<()> {
     if args[1] == "read-typed" {
         let typed = open(Path::new(&args[2]).join("typed.yaml"))?;
         assert_eq!(typed.get::<u64>(&["counter"])?, Some(52));
-        typed.transaction(|tx| {
+        typed.tx(|tx| {
             let count = tx.get::<u64>(&["counter"])?.unwrap();
             tx.set(&["counter"], count + 1)
         })?;
@@ -32,7 +42,7 @@ fn main() -> shared_yaml::Result<()> {
     }
     assert_eq!(args[1], "increment");
     for _ in 0..30 {
-        reader.transaction(|tx| {
+        reader.tx(|tx| {
             let count = tx.get::<u64>(&["count"])?.unwrap_or_default();
             tx.set(&["count"], count + 1)
         })?;
