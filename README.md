@@ -4,8 +4,6 @@ SharedYAML lets Rust and C# applications read, update, and watch the same UTF-8 
 
 ![Two apps read, update, and watch the same YAML file. A text editor can also open and save it.](https://raw.githubusercontent.com/kannagi0303/SharedYAML/dcc4f22d94aa12660d050489eb334ae39dce2344/docs/shared-yaml-overview.png)
 
-> **Upgrading to 0.4.0** — Stop all 0.3.x writers before switching a shared directory to 0.4.0. The two versions use independent locks and can overwrite each other's changes. Existing YAML files need no conversion.
-
 ## Overview
 
 - Simple YAML operations
@@ -76,14 +74,7 @@ Console.WriteLine(volume.Value);
 
 Use an empty key list for the root. A missing key gives Rust `None` or C# `Found == false`. YAML null is a present value. `rm` removes one key. C# also accepts `watch(callback)` for changes to the exact valid text.
 
-A synchronous `tx` commits changes together after success. Rust `Err` and C# exceptions discard the working copy. Returning `false` normally still commits. Use `try_tx` or `try_edit` to skip a busy directory. Each editor `write` publishes immediately and refreshes its snapshot. Release editors on the acquiring thread and keep subscriptions alive until done (Rust drop, C# Dispose).
-
-## Migrating from 0.3.x
-
-- Replace `transaction` and `try_transaction` with `tx` and `try_tx`. Use `rm` for `remove` and `read` for `read_text`. Use the same lowercase names in C#.
-- Replace `lock_text` with `edit` and its `text` / `replace` methods with `read` / `write`. For unconditional full replacement use `file.write(yaml)` directly.
-- For timed admission use `edit_for(timeout, cancellation)` with a Rust Duration or C# TimeSpan. For an existing Rust deadline pass the remaining duration and stop retrying on expiry. Zero attempts immediate admission. Cancellation returns no editor in Rust and throws in C#.
-- C# callers can replace `ReadDocument()` with `get<YamlNode>([])` for the root. For `UpdateText` and `TryUpdateText`, use a scoped editor and call `write` only when the callback produces new text.
+A synchronous `tx` commits changes together after success. Rust `Err` and C# exceptions discard the working copy. Returning `false` normally still commits. Use `try_tx` or `try_edit` to skip a busy directory. Use `edit_for` with a Rust `Duration` or C# `TimeSpan` to limit how long the editor waits for the lock. Each editor `write` publishes immediately and refreshes its snapshot. Release editors on the acquiring thread and keep subscriptions alive until done (Rust drop, C# Dispose).
 
 ## Platform scope
 
@@ -93,7 +84,7 @@ Use a stable, trusted directory under one account. Writers in the same directory
 
 ## Docs
 
-- [Storage rules for 0.4.0](https://github.com/kannagi0303/SharedYAML/blob/v0.4.0/spec/storage.md)
+- [Storage rules](https://github.com/kannagi0303/SharedYAML/blob/main/spec/storage.md)
 - [Rust package](https://crates.io/crates/shared-yaml) · [Rust API docs](https://docs.rs/shared-yaml) · [NuGet package](https://www.nuget.org/packages/SharedYAML)
 
 ## License
