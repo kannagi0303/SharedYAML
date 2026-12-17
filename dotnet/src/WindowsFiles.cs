@@ -17,7 +17,6 @@ internal static class WindowsFiles
     private const uint OpenReparsePoint = 0x00200000;
     private const uint ReadDeleteSharing = (uint)(FileShare.Read | FileShare.Delete);
     private const int FileDispositionInfo = 4;
-    private const int FileAttributeTagInfo = 9;
     private const int FileIdInfo = 18;
     private const int FileRenameInfo = 3;
     private const int FileRenameInfoEx = 22;
@@ -93,13 +92,13 @@ internal static class WindowsFiles
         return new Identity(BinaryPrimitives.ReadUInt64LittleEndian(buffer), new Guid(buffer[8..]));
     }
 
-    private static unsafe void VerifyRegular(SafeFileHandle handle, string path)
+    private static void VerifyRegular(SafeFileHandle handle, string path)
     {
-        ulong data = 0;
-        if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &data, sizeof(ulong)))
+        // FAT32 and exFAT reject FileAttributeTagInfo. Only the attribute bits are needed.
+        if (!GetFileInformationByHandle(handle, out var info))
             throw Failure($"Read file attributes for {path}");
         const FileAttributes unsupported = FileAttributes.Directory | FileAttributes.ReparsePoint;
-        if (((FileAttributes)(uint)data & unsupported) != 0)
+        if ((info.Attributes & unsupported) != 0)
             throw new IOException($"Expected a regular file without reparse points: {path}");
     }
 
@@ -155,6 +154,7 @@ internal static class WindowsFiles
     [StructLayout(LayoutKind.Explicit, Size = 52)]
     private struct LegacyInfo
     {
+        [FieldOffset(0)] public FileAttributes Attributes;
         [FieldOffset(28)] public uint Volume;
         [FieldOffset(44)] public uint High;
         [FieldOffset(48)] public uint Low;
